@@ -1920,6 +1920,90 @@ enum RiderOfferDeclineReason {
   final String label;
 }
 
+final class RiderOfferDeclineOptions {
+  const RiderOfferDeclineOptions({
+    required this.country,
+    required this.governed,
+    required this.labels,
+  });
+
+  factory RiderOfferDeclineOptions.fromJson(Object? value) {
+    final json = _roleObject(value, 'rider decline reasons');
+    final country = _roleString(json, 'country');
+    final governed = _roleBoolean(json, 'governed');
+    final items = json['items'];
+    if (!RegExp(r'^[A-Z]{2}$').hasMatch(country) ||
+        items is! List<Object?> ||
+        items.length > 50) {
+      throw const FormatException('Rider decline reasons are invalid.');
+    }
+    final labels = <RiderOfferDeclineReason, ({String en, String ta})>{};
+    for (final raw in items) {
+      final item = _roleObject(raw, 'rider decline reason');
+      final code = _roleString(item, 'code');
+      final reason = RiderOfferDeclineReason.values
+          .where((candidate) => candidate.code == code)
+          .firstOrNull;
+      final en = _roleString(item, 'name_en').trim();
+      final ta = _roleString(item, 'name_ta').trim();
+      if (reason == null ||
+          labels.containsKey(reason) ||
+          en.isEmpty ||
+          ta.isEmpty ||
+          en.runes.length > 128 ||
+          ta.runes.length > 128 ||
+          _roleInteger(item, 'master_revision') < 1) {
+        throw const FormatException('Rider decline reason is invalid.');
+      }
+      labels[reason] = (en: en, ta: ta);
+    }
+    if (!governed && labels.isNotEmpty) {
+      throw const FormatException('Rider decline governance is invalid.');
+    }
+    return RiderOfferDeclineOptions(
+      country: country,
+      governed: governed,
+      labels: Map.unmodifiable(labels),
+    );
+  }
+
+  final String country;
+  final bool governed;
+  final Map<RiderOfferDeclineReason, ({String en, String ta})> labels;
+
+  List<RiderOfferDeclineReason> get available => governed
+      ? RiderOfferDeclineReason.values
+            .where(labels.containsKey)
+            .toList(growable: false)
+      : RiderOfferDeclineReason.values;
+
+  String label(RiderOfferDeclineReason reason, String languageCode) {
+    final entry = labels[reason];
+    if (entry == null) return reason.label;
+    return languageCode == 'ta' ? entry.ta : entry.en;
+  }
+}
+
+final class RiderOfferDeclineReasonApi {
+  const RiderOfferDeclineReasonApi(this._client, {required this.country});
+  final ApiClient _client;
+  final String country;
+
+  Future<RiderOfferDeclineOptions> fetch() async {
+    final value = (await _client.send(
+      ApiRequest.get(
+        operation: 'configuration.rider_offer_decline_reasons',
+        path: '/v1/reasons',
+      ),
+      RiderOfferDeclineOptions.fromJson,
+    )).value;
+    if (value.country != country) {
+      throw const FormatException('Rider decline reason country mismatch.');
+    }
+    return value;
+  }
+}
+
 final class RiderOfferDecline {
   const RiderOfferDecline({
     required this.taskId,
@@ -2619,13 +2703,30 @@ final class RiderOperationsController extends ChangeNotifier {
     RiderCommandStore? commandStore,
     RiderLocationTracker? locationTracker,
     Future<ConsentPolicy?> Function()? deliveryPolicyLoader,
+    Future<RiderOfferDeclineOptions> Function()? declineReasonLoader,
   }) : _commandStore = commandStore ?? MemoryRiderCommandStore(),
        _locationTracker = locationTracker,
-       _deliveryPolicyLoader = deliveryPolicyLoader;
+       _deliveryPolicyLoader = deliveryPolicyLoader,
+       _declineReasonLoader = declineReasonLoader;
   final RiderOperationsRemote _remote;
   final RiderCommandStore _commandStore;
   final RiderLocationTracker? _locationTracker;
   final Future<ConsentPolicy?> Function()? _deliveryPolicyLoader;
+  final Future<RiderOfferDeclineOptions> Function()? _declineReasonLoader;
+
+  Future<RiderOfferDeclineOptions> offerDeclineReasons() async {
+    if (_disposed) throw StateError('Rider session has ended.');
+    final value =
+        await _declineReasonLoader?.call() ??
+        const RiderOfferDeclineOptions(
+          country: '',
+          governed: false,
+          labels: {},
+        );
+    if (_disposed) throw StateError('Rider session has ended.');
+    return value;
+  }
+
   ConsentController? _deliveryConsents;
   ConsentPolicy? _deliveryPolicy;
   bool get deliveryPrivacyEnforced => _deliveryConsents != null;

@@ -7,6 +7,67 @@ import 'package:planext4u_api_client/planext4u_api_client.dart';
 import 'package:planext4u_experience/planext4u_experience.dart';
 
 void main() {
+  test(
+    'configured decline reasons hide retired choices and keep Tamil labels',
+    () {
+      final options = RiderOfferDeclineOptions.fromJson({
+        'country': 'IN',
+        'governed': true,
+        'items': [
+          {
+            'code': 'SAFETY_CONCERN',
+            'name_en': 'Unsafe route',
+            'name_ta': 'பாதுகாப்பற்ற பாதை',
+            'master_revision': 2,
+          },
+        ],
+      });
+      expect(options.available, [RiderOfferDeclineReason.safetyConcern]);
+      expect(
+        options.label(RiderOfferDeclineReason.safetyConcern, 'ta'),
+        'பாதுகாப்பற்ற பாதை',
+      );
+      expect(
+        options.label(RiderOfferDeclineReason.safetyConcern, 'en'),
+        'Unsafe route',
+      );
+      expect(
+        () => RiderOfferDeclineOptions.fromJson({
+          'country': 'IN',
+          'governed': true,
+          'items': [
+            {
+              'code': 'PRIVATE_CASE',
+              'name_en': 'Internal',
+              'name_ta': 'உள்',
+              'master_revision': 1,
+            },
+          ],
+        }),
+        throwsFormatException,
+      );
+    },
+  );
+
+  test('reason API rejects an authenticated cross-country response', () async {
+    final transport = _ReasonTransport(country: 'NG');
+    final api = RiderOfferDeclineReasonApi(
+      ApiClient(
+        baseUrl: Uri.parse('https://api.planext4u.test'),
+        transport: transport,
+        authSession: const _StaticAuthSession(),
+        retryBudget: const ApiRetryBudget(maxAttempts: 1),
+      ),
+      country: 'IN',
+    );
+    await expectLater(api.fetch(), throwsFormatException);
+    expect(transport.requests.single.url.path, '/v1/reasons');
+    expect(
+      transport.requests.single.headers['Authorization'],
+      'Bearer rider-access-token',
+    );
+  });
+
   test('rider API sends a revisioned idempotent decline command', () async {
     final transport = _DeclineTransport();
     final api = RiderOperationsApi(
@@ -73,6 +134,7 @@ void main() {
     await controller.refreshTasks();
     await tester.pumpWidget(
       MaterialApp(
+        theme: ThemeData(splashFactory: InkRipple.splashFactory),
         home: Scaffold(
           body: RiderOperationsView(
             controller: controller,
@@ -97,6 +159,54 @@ void main() {
 
     expect(remote.reasons, [RiderOfferDeclineReason.tooFar]);
     expect(find.text('No delivery offers'), findsOneWidget);
+    controller.dispose();
+  });
+
+  testWidgets('rider decline uses only current governed reason choices', (
+    tester,
+  ) async {
+    final remote = _DeclineRemote();
+    final controller = RiderOperationsController(
+      remote,
+      declineReasonLoader: () async => RiderOfferDeclineOptions.fromJson({
+        'country': 'IN',
+        'governed': true,
+        'items': [
+          {
+            'code': 'SAFETY_CONCERN',
+            'name_en': 'Unsafe route',
+            'name_ta': 'பாதுகாப்பற்ற பாதை',
+            'master_revision': 2,
+          },
+        ],
+      }),
+    );
+    await controller.load();
+    await controller.refreshTasks();
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: ThemeData(splashFactory: InkRipple.splashFactory),
+        home: Scaffold(
+          body: RiderOperationsView(
+            controller: controller,
+            destination: const RoleDestination(
+              id: 'assignments',
+              label: 'Tasks',
+              icon: Icons.route_outlined,
+              capability: RoleCapability.riderAssignments,
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('decline-task-decline-001')));
+    await tester.pumpAndSettle();
+    expect(find.text('Unsafe route'), findsOneWidget);
+    expect(find.text('Pickup is too far'), findsNothing);
+    await tester.tap(find.byKey(const ValueKey('confirm-offer-decline')));
+    await tester.pumpAndSettle();
+    expect(remote.reasons, [RiderOfferDeclineReason.safetyConcern]);
     controller.dispose();
   });
 }
@@ -145,6 +255,34 @@ final class _DeclineTransport implements ApiTransport {
             'reason_code': 'SAFETY_CONCERN',
             'note': 'Unsafe road conditions',
             'declined_at': '2026-09-01T10:00:00Z',
+          }),
+        ),
+      ),
+    );
+  }
+}
+
+final class _ReasonTransport implements ApiTransport {
+  _ReasonTransport({required this.country});
+  final String country;
+  final requests = <TransportRequest>[];
+
+  @override
+  Future<TransportResponse> send(
+    TransportRequest request, {
+    required Duration timeout,
+    required ApiCancellationToken cancellationToken,
+  }) async {
+    requests.add(request);
+    return TransportResponse(
+      statusCode: 200,
+      headers: const {},
+      body: Uint8List.fromList(
+        utf8.encode(
+          jsonEncode({
+            'country': country,
+            'governed': false,
+            'items': <Object?>[],
           }),
         ),
       ),

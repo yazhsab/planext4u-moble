@@ -4052,8 +4052,32 @@ final class _RiderTaskCard extends StatelessWidget {
   }
 
   Future<void> _decline(BuildContext context) async {
+    RiderOfferDeclineOptions options;
+    try {
+      options = await controller.offerDeclineReasons();
+    } catch (_) {
+      if (context.mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Decline reasons are unavailable. Try again.'),
+          ),
+        );
+      }
+      return;
+    }
+    if (!context.mounted) return;
+    final available = options.available;
+    if (available.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text('No decline reasons are currently available.'),
+        ),
+      );
+      return;
+    }
     final note = TextEditingController();
-    var reason = RiderOfferDeclineReason.tooFar;
+    var reason = available.first;
+    final languageCode = Localizations.localeOf(context).languageCode;
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (context) => StatefulBuilder(
@@ -4075,8 +4099,11 @@ final class _RiderTaskCard extends StatelessWidget {
                   initialValue: reason,
                   decoration: const InputDecoration(labelText: 'Reason'),
                   items: [
-                    for (final value in RiderOfferDeclineReason.values)
-                      DropdownMenuItem(value: value, child: Text(value.label)),
+                    for (final value in available)
+                      DropdownMenuItem(
+                        value: value,
+                        child: Text(options.label(value, languageCode)),
+                      ),
                   ],
                   onChanged: (value) {
                     if (value != null) setDialogState(() => reason = value);

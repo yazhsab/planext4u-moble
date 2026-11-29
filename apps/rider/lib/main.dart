@@ -115,6 +115,10 @@ Future<Widget> _initializeRiderRuntime(
         RiderOperationsApi(client),
         commandStore: EncryptedRiderCommandStore(),
         locationTracker: GeolocatorRiderLocationTracker(),
+        declineReasonLoader: () => RiderOfferDeclineReasonApi(
+          client,
+          country: config.countryCode,
+        ).fetch(),
         deliveryPolicyLoader: () async {
           final config = await BootstrapApi(client).fetch(
             platform: Platform.isIOS
