@@ -109,10 +109,11 @@ class _AccountPrivacyScreenState extends State<AccountPrivacyScreen> {
               Text('${value.consentHistoryCount} consent history records'),
               Text('${value.vendorApplicationCount} vendor applications'),
               Text('${value.riderProfileCount} rider profiles'),
+              Text('${value.customerAddressCount} saved addresses'),
               Text('Generated ${value.generatedAt.toLocal()}'),
               const SizedBox(height: Planext4uSpacing.x3),
               const Text(
-                'Includes your profile, account roles, sessions, consent history and safe vendor/rider onboarding snapshots across countries. The file lists included and excluded data categories.',
+                'Includes your profile, account roles, sessions, consent history, saved addresses and safe vendor/rider onboarding snapshots across countries. The file lists included and excluded data categories.',
               ),
               if (value.document != null) ...[
                 const SizedBox(height: Planext4uSpacing.x3),

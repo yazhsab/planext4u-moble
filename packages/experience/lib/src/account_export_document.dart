@@ -10,7 +10,11 @@ final class AccountExportDocument {
 
   factory AccountExportDocument.fromJson(Map<String, Object?> source) {
     final version = source['schema_version'];
-    if (version != 1 && version != 2 && version != 3 && version != 4) {
+    if (version != 1 &&
+        version != 2 &&
+        version != 3 &&
+        version != 4 &&
+        version != 5) {
       throw const FormatException('Unsupported account export version.');
     }
     final generatedAt = DateTime.parse(
@@ -66,7 +70,7 @@ final class AccountExportDocument {
       ...consentFields,
       'country',
     });
-    if (version == 2 || version == 3 || version == 4) {
+    if (version == 2 || version == 3 || version == 4 || version == 5) {
       final snapshots = _records(source['contact_snapshots'], {
         'country',
         'revision',
@@ -95,7 +99,7 @@ final class AccountExportDocument {
       }
       portable['contact_snapshots'] = snapshots;
     }
-    if (version == 3 || version == 4) {
+    if (version == 3 || version == 4 || version == 5) {
       final history = _records(source['deletion_history'], {
         'id',
         'status',
@@ -145,7 +149,7 @@ final class AccountExportDocument {
             .toList(growable: false);
       }
     }
-    if (version == 4) {
+    if (version == 4 || version == 5) {
       final vendor = _records(source['vendor_applications'], {
         'country',
         'revision',
@@ -197,6 +201,73 @@ final class AccountExportDocument {
       }
       portable['rider_profiles'] = rider;
     }
+    if (version == 5) {
+      final addresses = _records(source['customer_addresses'], {
+        'id',
+        'country',
+        'label',
+        'line1',
+        'line2',
+        'postal_code',
+        'locality',
+        'latitude',
+        'longitude',
+        'serviceable',
+        'default',
+        'active',
+        'revision',
+        'geography_area_id',
+        'created_at',
+        'updated_at',
+      });
+      final seen = <String>{};
+      for (final address in addresses) {
+        final id = address['id'];
+        final country = address['country'];
+        final revision = address['revision'];
+        final created = address['created_at'];
+        final updated = address['updated_at'];
+        final latitude = address['latitude'];
+        final longitude = address['longitude'];
+        final area = address['geography_area_id'];
+        final createdAt = created is String ? DateTime.tryParse(created) : null;
+        final updatedAt = updated is String ? DateTime.tryParse(updated) : null;
+        if (id is! String ||
+            !RegExp(r'^[0-9a-fA-F-]{36}$').hasMatch(id) ||
+            !seen.add(id) ||
+            country is! String ||
+            !RegExp(r'^[A-Z]{2}$').hasMatch(country) ||
+            revision is! int ||
+            revision < 1 ||
+            address['serviceable'] is! bool ||
+            address['default'] is! bool ||
+            address['active'] is! bool ||
+            !_addressText(address['label'], 1, 60) ||
+            !_addressText(address['line1'], 3, 240) ||
+            !_addressText(address['line2'], 0, 240) ||
+            !_addressText(address['postal_code'], 3, 12) ||
+            !_addressText(address['locality'], 2, 100) ||
+            (latitude != null &&
+                (latitude is! num ||
+                    !latitude.isFinite ||
+                    latitude < -90 ||
+                    latitude > 90)) ||
+            (longitude != null &&
+                (longitude is! num ||
+                    !longitude.isFinite ||
+                    longitude < -180 ||
+                    longitude > 180)) ||
+            (area != null &&
+                (area is! String ||
+                    !RegExp(r'^[0-9a-fA-F-]{36}$').hasMatch(area))) ||
+            createdAt == null ||
+            updatedAt == null ||
+            updatedAt.isBefore(createdAt)) {
+          throw const FormatException('Invalid saved address export.');
+        }
+      }
+      portable['customer_addresses'] = addresses;
+    }
     final encoded = jsonEncode(portable);
     if (utf8.encode(encoded).length > 4 * 1024 * 1024) {
       throw const FormatException('The account export is too large.');
@@ -226,6 +297,12 @@ final class AccountExportDocument {
     }
     return value.cast<String>();
   }
+
+  static bool _addressText(Object? value, int min, int max) =>
+      value is String &&
+      value.runes.length >= min &&
+      value.runes.length <= max &&
+      !value.runes.any((code) => code < 32 || code == 127);
 
   static List<Map<String, Object?>> _records(
     Object? value,

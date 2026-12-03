@@ -27,7 +27,7 @@ void main() {
       expect(transport.requests.single.method, 'GET');
       expect(transport.requests.single.url.path, '/v1/me/data-export');
       expect(transport.requests.single.url.queryParametersAll, {
-        'schema': ['4'],
+        'schema': ['5'],
       });
     },
   );
@@ -170,11 +170,52 @@ void main() {
     }
   });
 
+  test('version five saves own addresses and drops unknown private fields', () {
+    final source = _payload()
+      ..['schema_version'] = 5
+      ..['contact_snapshots'] = <Object?>[]
+      ..['deletion_history'] = <Object?>[]
+      ..['vendor_applications'] = <Object?>[]
+      ..['rider_profiles'] = <Object?>[]
+      ..['customer_addresses'] = [
+        {
+          'id': '15151515-1515-4151-8151-151515151515',
+          'country': 'IN',
+          'label': 'Home',
+          'line1': '1 Main Road',
+          'line2': '',
+          'postal_code': '600001',
+          'locality': 'Chennai',
+          'serviceable': true,
+          'default': true,
+          'active': true,
+          'revision': 1,
+          'created_at': '2026-10-25T12:00:00Z',
+          'updated_at': '2026-10-25T12:00:00Z',
+          'internal_note': 'private-server-note',
+        },
+      ];
+    final export = AccountDataExport.fromJson(source);
+    expect(export.customerAddressCount, 1);
+    final saved = export.document!.json;
+    expect(saved, contains('1 Main Road'));
+    expect(saved, isNot(contains('private-server-note')));
+    final invalid = Map<String, Object?>.from(source)
+      ..['customer_addresses'] = [
+        {
+          ...(source['customer_addresses']! as List).single
+              as Map<String, Object?>,
+          'latitude': 120,
+        },
+      ];
+    expect(() => AccountDataExport.fromJson(invalid), throwsFormatException);
+  });
+
   test(
     'unsupported versions and malformed or oversized records fail closed',
     () {
       expect(
-        () => AccountDataExport.fromJson(_payload()..['schema_version'] = 5),
+        () => AccountDataExport.fromJson(_payload()..['schema_version'] = 6),
         throwsFormatException,
       );
       expect(
@@ -395,11 +436,12 @@ final class _ExportTransport implements ApiTransport {
         utf8.encode(
           jsonEncode(
             _payload()
-              ..['schema_version'] = 4
+              ..['schema_version'] = 5
               ..['contact_snapshots'] = <Object?>[]
               ..['deletion_history'] = <Object?>[]
               ..['vendor_applications'] = <Object?>[]
-              ..['rider_profiles'] = <Object?>[],
+              ..['rider_profiles'] = <Object?>[]
+              ..['customer_addresses'] = <Object?>[],
           ),
         ),
       ),

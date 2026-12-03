@@ -588,6 +588,7 @@ final class AccountDataExport {
     this.consentHistoryCount = 0,
     this.vendorApplicationCount = 0,
     this.riderProfileCount = 0,
+    this.customerAddressCount = 0,
   });
   factory AccountDataExport.fromJson(Object? value) {
     final json = _object(value, 'account data export');
@@ -597,11 +598,16 @@ final class AccountDataExport {
       sessionCount: _list(json, 'sessions').length,
       consentCount: _list(json, 'consents').length,
       consentHistoryCount: _list(json, 'consent_history').length,
-      vendorApplicationCount: json['schema_version'] == 4
+      vendorApplicationCount:
+          json['schema_version'] == 4 || json['schema_version'] == 5
           ? _list(json, 'vendor_applications').length
           : 0,
-      riderProfileCount: json['schema_version'] == 4
+      riderProfileCount:
+          json['schema_version'] == 4 || json['schema_version'] == 5
           ? _list(json, 'rider_profiles').length
+          : 0,
+      customerAddressCount: json['schema_version'] == 5
+          ? _list(json, 'customer_addresses').length
           : 0,
       document: AccountExportDocument.fromJson(json),
     );
@@ -610,7 +616,7 @@ final class AccountDataExport {
   final String identityId;
   final int sessionCount, consentCount;
   final int consentHistoryCount;
-  final int vendorApplicationCount, riderProfileCount;
+  final int vendorApplicationCount, riderProfileCount, customerAddressCount;
   final AccountExportDocument? document;
 }
 
@@ -1042,7 +1048,7 @@ final class Phase5Api implements Phase5Remote {
     '/v1/me/data-export',
     AccountDataExport.fromJson,
     query: const {
-      'schema': ['4'],
+      'schema': ['5'],
     },
   );
 
