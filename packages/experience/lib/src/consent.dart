@@ -2,7 +2,10 @@ import 'package:flutter/foundation.dart';
 import 'package:planext4u_api_client/planext4u_api_client.dart';
 
 enum ConsentPurpose {
+  termsOfService('TERMS_OF_SERVICE'),
+  privacyPolicy('PRIVACY_POLICY'),
   analytics('ANALYTICS'),
+  advertising('ADVERTISING'),
   marketing('MARKETING'),
   locationServiceability('LOCATION_SERVICEABILITY'),
   locationDelivery('LOCATION_DELIVERY');
@@ -113,25 +116,39 @@ final class ConsentController extends ChangeNotifier {
   final ConsentRemote _remote;
   Map<ConsentPurpose, ConsentEvidence> _evidence = const {};
   bool _loading = false;
+  bool _disposed = false;
+  int _loadEpoch = 0, _mutationRevision = 0;
+  final Set<ConsentPurpose> _writing = {};
 
   Map<ConsentPurpose, ConsentEvidence> get evidence => _evidence;
   bool get loading => _loading;
+  bool updating(ConsentPurpose purpose) => _writing.contains(purpose);
   bool granted(ConsentPurpose purpose, String policyVersion) {
+    if (_disposed) return false;
     final value = _evidence[purpose];
     return value?.granted == true && value?.policyVersion == policyVersion;
   }
 
   Future<void> load() async {
+    _checkActive();
+    final epoch = ++_loadEpoch, revision = _mutationRevision;
     _loading = true;
     notifyListeners();
     try {
       final values = await _remote.list();
+      _checkActive();
+      if (epoch != _loadEpoch || revision != _mutationRevision) return;
+      if (values.map((v) => v.purpose).toSet().length != values.length) {
+        throw const FormatException('Duplicate consent purpose.');
+      }
       _evidence = Map.unmodifiable({
         for (final value in values) value.purpose: value,
       });
     } finally {
-      _loading = false;
-      notifyListeners();
+      if (!_disposed && epoch == _loadEpoch) {
+        _loading = false;
+        notifyListeners();
+      }
     }
   }
 
@@ -140,12 +157,50 @@ final class ConsentController extends ChangeNotifier {
     required bool granted,
     required String policyVersion,
   }) async {
-    final recorded = await _remote.record(
-      purpose: purpose,
-      granted: granted,
-      policyVersion: policyVersion,
-    );
-    _evidence = Map.unmodifiable({..._evidence, purpose: recorded});
+    _checkActive();
+    if (_writing.contains(purpose)) {
+      throw StateError('This consent update is already pending.');
+    }
+    _writing.add(purpose);
+    _mutationRevision++;
     notifyListeners();
+    try {
+      final recorded = await _remote.record(
+        purpose: purpose,
+        granted: granted,
+        policyVersion: policyVersion,
+      );
+      _checkActive();
+      if (recorded.purpose != purpose ||
+          recorded.granted != granted ||
+          recorded.policyVersion != policyVersion) {
+        throw const FormatException(
+          'Consent receipt does not match the requested choice.',
+        );
+      }
+      _evidence = Map.unmodifiable({..._evidence, purpose: recorded});
+    } finally {
+      _writing.remove(purpose);
+      _mutationRevision++;
+      if (!_disposed) notifyListeners();
+    }
+  }
+
+  void _checkActive() {
+    if (_disposed) {
+      throw const ApiAuthenticationFailure(
+        code: 'CONSENT_SESSION_CHANGED',
+        message: 'Sign in again to manage privacy choices.',
+        correlationId: 'consent-session',
+      );
+    }
+  }
+
+  @override
+  void dispose() {
+    _disposed = true;
+    _loadEpoch++;
+    _evidence = const {};
+    super.dispose();
   }
 }

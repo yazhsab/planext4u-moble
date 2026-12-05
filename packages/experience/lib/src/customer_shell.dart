@@ -4,13 +4,17 @@ import 'package:planext4u_identity/planext4u_identity.dart';
 
 import 'account_privacy.dart';
 import 'account_privacy_screen.dart';
+import 'registration_rewards_screen.dart';
 import 'appearance_preferences.dart';
 import 'appearance_preferences_screen.dart';
 import 'bootstrap.dart';
 import 'catalog.dart';
+import 'catalog_location_widgets.dart';
+import 'customer_advertising.dart';
 import 'commerce.dart';
 import 'food.dart';
 import 'food_screens.dart';
+import 'franchise_bank_screen.dart';
 import 'identity_profile.dart';
 import 'identity_profile_screen.dart';
 import 'localization.dart';
@@ -24,13 +28,32 @@ import 'service_booking.dart';
 import 'service_booking_screens.dart';
 import 'session_management_screen.dart';
 import 'social.dart';
+import 'social_recipients.dart';
+import 'social_creator_screens.dart';
 import 'social_screens.dart';
+import 'storefront_cards.dart';
 import 'support.dart';
 import 'support_screen.dart';
 import 'transaction_screens.dart';
 import 'transactions.dart';
 
-enum CustomerDestination { home, food, explore, activity, profile }
+enum CustomerDestination {
+  home,
+  food,
+  explore,
+  activity,
+  profile,
+  socio,
+  services,
+}
+
+const _customerTabs = [
+  CustomerDestination.home,
+  CustomerDestination.explore,
+  CustomerDestination.socio,
+  CustomerDestination.services,
+  CustomerDestination.profile,
+];
 
 sealed class CustomerDeepLink {
   const CustomerDeepLink();
@@ -144,26 +167,6 @@ const _fallbackTrustBenefits = [
 
 const _fallbackCustomerHomeSections = [
   HomeSectionConfig(
-    id: 'fallback-hero',
-    kind: 'HERO',
-    titleKey: 'home.hero',
-    displayTitle: 'Smart shopping, everyday.',
-    displaySubtitle:
-        'Shop local products and trusted services from one secure place.',
-    actionLabel: 'Start shopping',
-    actionRoute: '/app/catalog',
-    enabled: true,
-    priority: 0,
-  ),
-  HomeSectionConfig(
-    id: 'fallback-trust',
-    kind: 'TRUST_BENEFITS',
-    titleKey: 'home.trust',
-    enabled: true,
-    priority: 5,
-    items: _fallbackTrustBenefits,
-  ),
-  HomeSectionConfig(
     id: 'fallback-categories',
     kind: 'CATEGORY_GRID',
     titleKey: 'home.categories',
@@ -208,10 +211,18 @@ final class CustomerHomeScreen extends StatefulWidget {
     this.profileDisplayName,
     this.onSignOut,
     this.homeSections = const [],
+    this.deliveryArea,
+    this.onChangeLocation,
+    this.onPrivacyChoices,
+    this.advertisementBuilder,
     super.key,
   });
 
+  final CustomerAdvertisementBuilder? advertisementBuilder;
   final CatalogController controller;
+  final String? deliveryArea;
+  final VoidCallback? onChangeLocation;
+  final VoidCallback? onPrivacyChoices;
   final CustomerDestination initialDestination;
   final String? initialItemId;
   final MarketplaceController? marketplaceController;
@@ -245,6 +256,9 @@ final class CustomerHomeScreen extends StatefulWidget {
 
 class _CustomerHomeScreenState extends State<CustomerHomeScreen> {
   late CustomerDestination _destination = widget.initialDestination;
+  int _paymentEpoch = 0;
+  bool _retryingRecoveredPayment = false;
+  bool _focusExploreSearch = false;
 
   @override
   void initState() {
@@ -276,6 +290,19 @@ class _CustomerHomeScreenState extends State<CustomerHomeScreen> {
   @override
   void didUpdateWidget(CustomerHomeScreen oldWidget) {
     super.didUpdateWidget(oldWidget);
+    if (!identical(oldWidget.controller, widget.controller) ||
+        !identical(
+          oldWidget.transactionController,
+          widget.transactionController,
+        ) ||
+        !identical(
+          oldWidget.serviceBookingController,
+          widget.serviceBookingController,
+        ) ||
+        !identical(oldWidget.paymentLauncher, widget.paymentLauncher)) {
+      ++_paymentEpoch;
+      _retryingRecoveredPayment = false;
+    }
     if (oldWidget.controller != widget.controller) {
       oldWidget.controller.removeListener(_changed);
       widget.controller.addListener(_changed);
@@ -294,6 +321,7 @@ class _CustomerHomeScreenState extends State<CustomerHomeScreen> {
 
   @override
   void dispose() {
+    ++_paymentEpoch;
     widget.controller.removeListener(_changed);
     widget.transactionController?.removeListener(_changed);
     widget.identityProfileController?.removeListener(_changed);
@@ -307,170 +335,316 @@ class _CustomerHomeScreenState extends State<CustomerHomeScreen> {
   @override
   Widget build(BuildContext context) {
     final strings = Planext4uLocalizations.of(context);
-    return Scaffold(
-      appBar: AppBar(
-        title: Text(switch (_destination) {
-          CustomerDestination.home => strings.homeTitle,
-          CustomerDestination.food => 'Food',
-          CustomerDestination.explore => strings.exploreTitle,
-          CustomerDestination.activity => strings.activityTitle,
-          CustomerDestination.profile => strings.accountTitle,
-        }),
-        actions: [
-          if (widget.socialController != null)
-            IconButton(
-              key: const ValueKey('open-social'),
-              tooltip: 'Open Socio',
-              onPressed: _openSocial,
-              icon: const Icon(Icons.people_alt_outlined),
-            ),
-          if (widget.phase5Controller != null)
-            IconButton(
-              key: const ValueKey('open-community'),
-              tooltip: 'Open Homes, Classifieds and Emergency',
-              onPressed: () => _openCommunity(0),
-              icon: const Icon(Icons.grid_view_rounded),
-            ),
-          if (widget.cartController != null)
-            IconButton(
-              tooltip: 'Open cart',
-              onPressed: _openCart,
-              icon: const Icon(Icons.shopping_cart_outlined),
-            ),
-        ],
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    final textScale = MediaQuery.textScalerOf(context).scale(1);
+    final transaction = widget.transactionController;
+    final payment = transaction?.state.payment;
+    final onHome = _destination == CustomerDestination.home;
+    final hasOwnHeader =
+        (_destination == CustomerDestination.socio &&
+            (widget.socialController != null ||
+                widget.phase5Controller != null)) ||
+        (_destination == CustomerDestination.services &&
+            _servicePostalCode != null);
+    final showSearch = onHome && widget.marketplaceController != null;
+    final viewportWidth = MediaQuery.sizeOf(context).width;
+    final showWrappedHeader = textScale >= 1.25 || viewportWidth < 360;
+    final searchHeight = showWrappedHeader ? 32 + 42 * textScale : 64.0;
+    final showLocation =
+        onHome &&
+        (widget.onChangeLocation != null ||
+            widget.deliveryArea?.isNotEmpty == true);
+    final useRail = viewportWidth >= 840;
+    final selectedIndex = _customerTabs.indexOf(switch (_destination) {
+      CustomerDestination.food => CustomerDestination.home,
+      CustomerDestination.activity => CustomerDestination.profile,
+      _ => _destination,
+    });
+    void select(int index) => _selectBottomDestination(_customerTabs[index]);
+    final destinations = <NavigationDestination>[
+      NavigationDestination(
+        icon: const Icon(Icons.home_outlined),
+        selectedIcon: const Icon(Icons.home),
+        label: strings.homeTitle,
       ),
-      body: SafeArea(
-        child: Column(
-          children: [
-            if (widget.transactionController?.state.payment?.pending == true)
-              MaterialBanner(
+      NavigationDestination(
+        icon: const Icon(Icons.shopping_bag_outlined),
+        selectedIcon: const Icon(Icons.shopping_bag_rounded),
+        label: strings.shopTitle,
+      ),
+      NavigationDestination(
+        icon: const Icon(Icons.people_alt_outlined),
+        selectedIcon: const Icon(Icons.people_alt),
+        label: strings.socioTitle,
+      ),
+      NavigationDestination(
+        icon: const Icon(Icons.home_repair_service_outlined),
+        selectedIcon: const Icon(Icons.home_repair_service_rounded),
+        label: strings.servicesTitle,
+      ),
+      NavigationDestination(
+        icon: const Icon(Icons.person_outline),
+        selectedIcon: const Icon(Icons.person),
+        label: strings.accountTitle,
+      ),
+    ];
+    final content = Column(
+      children: [
+        if (_destination != CustomerDestination.socio &&
+            transaction?.state.paymentConfirmationPending == true)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 10, 16, 0),
+            child: ClipRRect(
+              borderRadius: BorderRadius.circular(14),
+              child: MaterialBanner(
+                backgroundColor: colors.secondaryContainer,
+                dividerColor: Colors.transparent,
+                leading: Icon(
+                  Icons.schedule_rounded,
+                  size: 20,
+                  color: colors.onSecondaryContainer,
+                ),
+                forceActionsBelow: textScale >= 1.6,
                 content: Text(
-                  widget.transactionController!.state.payment!.status ==
-                          'FAILED_RETRYABLE'
+                  payment == null
+                      ? transaction?.state.message ??
+                            'Your previous payment request needs review. Check its status before starting another.'
+                      : payment.needsReview
+                      ? 'Your previous payment request needs review. Check its status before starting another.'
+                      : payment.canRetryPayment
                       ? 'Your previous payment needs attention.'
                       : 'Your previous payment is still being confirmed.',
                 ),
+                contentTextStyle: theme.textTheme.bodyMedium?.copyWith(
+                  color: colors.onSecondaryContainer,
+                ),
                 actions: [
-                  if (widget
-                      .transactionController!
-                      .state
-                      .payment!
-                      .allowedActions
-                      .contains('RETRY'))
+                  if (payment?.canRetryPayment == true)
                     TextButton(
-                      onPressed: _retryRecoveredPayment,
+                      onPressed: _retryingRecoveredPayment
+                          ? null
+                          : _retryRecoveredPayment,
                       child: const Text('Retry payment'),
                     ),
                   TextButton(
-                    onPressed: widget.transactionController!.recoverPayment,
+                    onPressed: _retryingRecoveredPayment
+                        ? null
+                        : transaction!.recoverPayment,
                     child: const Text('Check status'),
                   ),
                 ],
               ),
-            Expanded(child: _body(strings)),
-          ],
+            ),
+          ),
+        Expanded(
+          child: onHome
+              ? Planext4uReadingPane(maxWidth: 1040, child: _body(strings))
+              : _body(strings),
         ),
+      ],
+    );
+    return Scaffold(
+      appBar: hasOwnHeader
+          ? null
+          : AppBar(
+              toolbarHeight: showLocation
+                  ? 60 * textScale.clamp(1.0, 2.5)
+                  : null,
+              title: showLocation
+                  ? InkWell(
+                      onTap: widget.onChangeLocation,
+                      borderRadius: BorderRadius.circular(10),
+                      child: Row(
+                        children: [
+                          const Planext4uIconTile(
+                            Icons.location_on_rounded,
+                            size: 36,
+                          ),
+                          const SizedBox(width: 10),
+                          Flexible(
+                            child: Column(
+                              mainAxisSize: MainAxisSize.min,
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                Text(
+                                  strings.deliveryAddress,
+                                  maxLines: showWrappedHeader ? 2 : 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: theme.textTheme.labelSmall?.copyWith(
+                                    color: colors.onSurfaceVariant,
+                                  ),
+                                ),
+                                Text(
+                                  widget.deliveryArea?.isNotEmpty == true
+                                      ? widget.deliveryArea!
+                                      : strings.chooseManually,
+                                  maxLines: showWrappedHeader ? 2 : 1,
+                                  overflow: TextOverflow.ellipsis,
+                                  style: theme.textTheme.titleMedium?.copyWith(
+                                    color: colors.onSurface,
+                                    fontWeight: FontWeight.w800,
+                                  ),
+                                ),
+                              ],
+                            ),
+                          ),
+                          if (widget.onChangeLocation != null)
+                            const Icon(
+                              Icons.keyboard_arrow_down_rounded,
+                              size: 19,
+                            ),
+                        ],
+                      ),
+                    )
+                  : Text(switch (_destination) {
+                      CustomerDestination.home => strings.homeTitle,
+                      CustomerDestination.food => strings.foodTitle,
+                      CustomerDestination.explore => strings.shopTitle,
+                      CustomerDestination.activity => strings.activityTitle,
+                      CustomerDestination.profile => strings.accountTitle,
+                      CustomerDestination.socio => strings.socioTitle,
+                      CustomerDestination.services => strings.servicesTitle,
+                    }),
+              bottom: showSearch
+                  ? PreferredSize(
+                      preferredSize: Size.fromHeight(searchHeight),
+                      child: SizedBox(
+                        height: searchHeight,
+                        child: Padding(
+                          padding: const EdgeInsets.fromLTRB(16, 0, 16, 12),
+                          child: Center(
+                            child: Planext4uDiscoverySearch(
+                              key: const ValueKey('home-search'),
+                              label: strings.searchLocal,
+                              inHeader: true,
+                              onTap: () => _openExplore(focusSearch: true),
+                            ),
+                          ),
+                        ),
+                      ),
+                    )
+                  : null,
+              actions: [
+                if (!onHome && widget.phase5Controller != null)
+                  IconButton(
+                    key: const ValueKey('open-community'),
+                    tooltip: 'Open Homes, Classifieds and Emergency',
+                    onPressed: () => _openCommunity(0),
+                    icon: const Icon(Icons.grid_view_rounded),
+                  ),
+                if (widget.cartController case final cart?)
+                  Padding(
+                    padding: const EdgeInsets.only(right: 8),
+                    child: ListenableBuilder(
+                      listenable: cart,
+                      builder: (context, _) {
+                        final count = cart.state.cart?.items.length ?? 0;
+                        return IconButton.filledTonal(
+                          key: const ValueKey('open-customer-cart'),
+                          tooltip: strings.cartTitle,
+                          onPressed: _openCart,
+                          icon: Badge(
+                            isLabelVisible: count > 0,
+                            label: Text(count > 99 ? '99+' : '$count'),
+                            child: const Icon(Icons.shopping_bag_outlined),
+                          ),
+                        );
+                      },
+                    ),
+                  ),
+              ],
+            ),
+      body: SafeArea(
+        child: useRail
+            ? Row(
+                children: [
+                  NavigationRail(
+                    scrollable: true,
+                    extended: MediaQuery.sizeOf(context).width >= 1100,
+                    labelType: MediaQuery.sizeOf(context).width >= 1100
+                        ? NavigationRailLabelType.none
+                        : NavigationRailLabelType.selected,
+                    selectedIndex: selectedIndex,
+                    onDestinationSelected: select,
+                    destinations: [
+                      for (final destination in destinations)
+                        NavigationRailDestination(
+                          icon: destination.icon,
+                          selectedIcon: destination.selectedIcon,
+                          label: Text(destination.label),
+                        ),
+                    ],
+                  ),
+                  const VerticalDivider(width: 1),
+                  Expanded(
+                    child: Planext4uReadingPane(maxWidth: 1120, child: content),
+                  ),
+                ],
+              )
+            : content,
       ),
-      bottomNavigationBar: NavigationBar(
-        height: switch (MediaQuery.textScalerOf(context).scale(1)) {
-          >= 1.8 => 112,
-          > 1.15 => 96,
-          _ => null,
-        },
-        selectedIndex: _bottomNavigationIndex,
-        onDestinationSelected: _selectBottomDestination,
-        destinations: [
-          NavigationDestination(
-            icon: const Icon(Icons.home_outlined),
-            selectedIcon: const Icon(Icons.home),
-            label: strings.homeTitle,
-          ),
-          NavigationDestination(
-            icon: const Icon(Icons.people_alt_outlined),
-            selectedIcon: const Icon(Icons.people_alt),
-            label: strings.socioTitle,
-          ),
-          NavigationDestination(
-            icon: const Icon(Icons.grid_view_outlined),
-            selectedIcon: const Icon(Icons.grid_view_rounded),
-            label: strings.categories,
-          ),
-          NavigationDestination(
-            icon: const Icon(Icons.person_outline),
-            selectedIcon: const Icon(Icons.person),
-            label: strings.accountTitle,
-          ),
-          NavigationDestination(
-            icon: const Icon(Icons.shopping_cart_outlined),
-            selectedIcon: const Icon(Icons.shopping_cart),
-            label: strings.cartTitle,
-          ),
-        ],
-      ),
+      bottomNavigationBar: useRail
+          ? null
+          : Planext4uNavigationBar(
+              selectedIndex: selectedIndex,
+              onDestinationSelected: select,
+              destinations: destinations,
+            ),
     );
   }
 
-  int get _bottomNavigationIndex => switch (_destination) {
-    CustomerDestination.home || CustomerDestination.food => 0,
-    CustomerDestination.explore => 2,
-    CustomerDestination.activity || CustomerDestination.profile => 3,
-  };
-
-  void _selectBottomDestination(int index) {
-    switch (index) {
-      case 0:
-        setState(() => _destination = CustomerDestination.home);
-        return;
-      case 1:
-        if (widget.socialController == null) {
-          _showUnavailable('Socio');
-        } else {
-          _openSocial();
-        }
-        return;
-      case 2:
-        setState(() => _destination = CustomerDestination.explore);
-        return;
-      case 3:
-        setState(() => _destination = CustomerDestination.profile);
-        return;
-      case 4:
-        if (widget.cartController == null) {
-          _showUnavailable('Cart');
-        } else {
-          _openCart();
-        }
-        return;
+  void _selectBottomDestination(CustomerDestination destination) {
+    if (destination == CustomerDestination.explore) {
+      _openExplore();
+    } else if (destination == CustomerDestination.services) {
+      _selectServices();
+    } else {
+      setState(() => _destination = destination);
     }
   }
 
-  void _showUnavailable(String feature) {
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(content: Text('$feature is temporarily unavailable.')),
-    );
+  void _openExplore({bool focusSearch = false}) {
+    setState(() {
+      _focusExploreSearch = focusSearch;
+      _destination = CustomerDestination.explore;
+    });
   }
 
   Future<void> _retryRecoveredPayment() async {
     final controller = widget.transactionController;
-    if (controller == null) return;
-    final payment = await controller.retryPayment();
-    if (payment == null) return;
-    try {
-      await widget.paymentLauncher.launch(payment);
-    } catch (_) {
-      // The encrypted payment identifier remains available for another retry.
+    final launcher = widget.paymentLauncher;
+    final epoch = _paymentEpoch;
+    final route = ModalRoute.of(context);
+    bool foreground() => route?.isCurrent ?? true;
+    bool current() =>
+        mounted &&
+        epoch == _paymentEpoch &&
+        identical(widget.transactionController, controller) &&
+        controller?.isDisposed == false &&
+        identical(widget.paymentLauncher, launcher);
+    if (controller == null ||
+        controller.isDisposed ||
+        _retryingRecoveredPayment ||
+        !foreground()) {
+      return;
     }
-    await controller.recoverPayment();
-  }
-
-  Future<void> _openAccountPrivacy() async {
-    final controller = widget.accountPrivacyController;
-    if (controller == null) return;
-    await Navigator.of(context).push(
-      MaterialPageRoute<void>(
-        builder: (_) => AccountPrivacyScreen(controller: controller),
-      ),
-    );
+    setState(() => _retryingRecoveredPayment = true);
+    try {
+      final payment = await controller.retryPayment();
+      if (!current() || payment == null || !foreground()) return;
+      if (payment.canContinuePayment) {
+        try {
+          await launcher.launch(payment);
+        } catch (_) {
+          // Unknown payment outcomes remain in the scoped recovery store.
+        }
+      }
+      if (!current()) return;
+      await controller.recoverPayment();
+    } finally {
+      if (current()) setState(() => _retryingRecoveredPayment = false);
+    }
   }
 
   Future<void> _openIdentityProfile() async {
@@ -508,15 +682,36 @@ class _CustomerHomeScreenState extends State<CustomerHomeScreen> {
   }
 
   Widget _body(Planext4uLocalizations strings) {
+    if (_destination == CustomerDestination.socio) {
+      if (widget.socialController case final social?) {
+        return _socialScreen(social);
+      }
+      if (widget.phase5Controller case final community?) {
+        return _communityScreen(community, 0);
+      }
+      return const Planext4uStatePanel(
+        state: Planext4uViewState.empty,
+        title: 'Socio is unavailable',
+        message: 'Check back for updates from your community.',
+      );
+    }
+    if (_destination == CustomerDestination.services) return _servicesTab();
     if (_destination == CustomerDestination.food &&
         widget.foodController != null) {
-      return CustomerFoodScreen(controller: widget.foodController!);
+      return CustomerFoodScreen(
+        controller: widget.foodController!,
+        paymentLauncher: widget.paymentLauncher,
+        deliveryPostalCode: widget.foodController!.postalCode,
+        onChangeLocation: widget.onChangeLocation,
+      );
     }
     if (_destination == CustomerDestination.explore &&
         widget.marketplaceController != null) {
       return MarketplaceExploreScreen(
         controller: widget.marketplaceController!,
         onItemSelected: _openProduct,
+        advertisementBuilder: widget.advertisementBuilder,
+        autofocusSearch: _focusExploreSearch,
       );
     }
     if (_destination == CustomerDestination.activity &&
@@ -524,6 +719,7 @@ class _CustomerHomeScreenState extends State<CustomerHomeScreen> {
       return CustomerActivityScreen(
         controller: widget.transactionController!,
         paymentLauncher: widget.paymentLauncher,
+        registrationRewards: widget.phase5Controller?.registrationRewards,
       );
     }
     if (_destination != CustomerDestination.home) {
@@ -536,146 +732,237 @@ class _CustomerHomeScreenState extends State<CustomerHomeScreen> {
                 ?.profile
                 .displayName ??
             widget.profileDisplayName;
-        return ListView(
-          padding: const EdgeInsets.all(Planext4uSpacing.x4),
-          children: [
-            CircleAvatar(
-              radius: 36,
-              child: Text(
-                (displayName?.trim().isNotEmpty ?? false)
-                    ? displayName!.trim()[0].toUpperCase()
-                    : 'P',
+        return Planext4uReadingPane(
+          child: ListView(
+            key: const ValueKey('customer-account-list'),
+            padding: const EdgeInsets.all(Planext4uSpacing.x4),
+            children: [
+              Planext4uPageLead(
+                title: displayName?.trim().isNotEmpty == true
+                    ? displayName!.trim()
+                    : 'Planext4u customer',
+                icon: Icons.person_outline_rounded,
               ),
-            ),
-            const SizedBox(height: Planext4uSpacing.x3),
-            Text(
-              displayName?.trim().isNotEmpty ?? false
-                  ? displayName!.trim()
-                  : 'Planext4u customer',
-              textAlign: TextAlign.center,
-              style: Theme.of(context).textTheme.titleLarge,
-            ),
-            const SizedBox(height: Planext4uSpacing.x5),
-            if (widget.identityProfileController != null)
-              ListTile(
-                key: const ValueKey('customer-edit-identity-profile'),
-                leading: const Icon(Icons.manage_accounts_outlined),
-                title: const Text('Personal profile'),
-                subtitle: const Text(
-                  'Edit your display name, language and time zone',
+              const SizedBox(height: Planext4uSpacing.x4),
+              _CustomerAccountSection(
+                title: 'Profile and delivery',
+                children: [
+                  if (widget.identityProfileController != null)
+                    ListTile(
+                      key: const ValueKey('customer-edit-identity-profile'),
+                      leading: const Icon(Icons.manage_accounts_outlined),
+                      title: const Text('Personal profile'),
+                      subtitle: const Text(
+                        'Edit your display name, language and time zone',
+                      ),
+                      onTap: _openIdentityProfile,
+                    ),
+                  ListTile(
+                    leading: const Icon(Icons.location_on_outlined),
+                    title: const Text('Saved addresses'),
+                    subtitle: const Text(
+                      'Manage serviceable delivery locations',
+                    ),
+                    onTap: widget.transactionController == null
+                        ? null
+                        : () => Navigator.of(context).push(
+                            MaterialPageRoute<void>(
+                              builder: (_) => CustomerAddressesScreen(
+                                controller: widget.transactionController!,
+                              ),
+                            ),
+                          ),
+                  ),
+                ],
+              ),
+              if (widget.transactionController != null ||
+                  widget.serviceBookingController != null ||
+                  widget.phase5Controller?.registrationRewards != null ||
+                  widget.socialController?.socialCreatorRewards != null)
+                _CustomerAccountSection(
+                  title: 'Orders and rewards',
+                  children: [
+                    if (widget.transactionController != null) ...[
+                      ListTile(
+                        key: const ValueKey('open-customer-wallet'),
+                        leading: const Icon(
+                          Icons.account_balance_wallet_outlined,
+                        ),
+                        title: Text(strings.walletRewardsTitle),
+                        subtitle: Text(strings.walletRewardsSummary),
+                        onTap: () => Navigator.of(context).push(
+                          MaterialPageRoute<void>(
+                            builder: (context) => Scaffold(
+                              appBar: AppBar(
+                                toolbarHeight: MediaQuery.textScalerOf(context)
+                                    .scale(kToolbarHeight)
+                                    .clamp(kToolbarHeight, double.infinity),
+                                title: Text(
+                                  Planext4uLocalizations.of(
+                                    context,
+                                  ).walletRewardsTitle,
+                                ),
+                              ),
+                              body: CustomerActivityScreen(
+                                controller: widget.transactionController!,
+                                initialTab: CustomerActivityTab.wallet,
+                                paymentLauncher: widget.paymentLauncher,
+                                registrationRewards: widget
+                                    .phase5Controller
+                                    ?.registrationRewards,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                      ListTile(
+                        key: const ValueKey('open-order-activity'),
+                        leading: const Icon(Icons.receipt_long_outlined),
+                        title: Text(strings.activityTitle),
+                        subtitle: const Text(
+                          'Orders, tracking, returns and payment recovery',
+                        ),
+                        onTap: () => setState(
+                          () => _destination = CustomerDestination.activity,
+                        ),
+                      ),
+                    ],
+                    if (widget.serviceBookingController != null)
+                      ListTile(
+                        leading: const Icon(Icons.home_repair_service_outlined),
+                        title: const Text('Local service bookings'),
+                        subtitle: const Text(
+                          'Appointments, start code and completion evidence',
+                        ),
+                        onTap: _selectServices,
+                      ),
+                    if (widget.phase5Controller?.registrationRewards
+                        case final rewards?)
+                      ListTile(
+                        key: const ValueKey('open-registration-rewards'),
+                        leading: const Icon(Icons.card_giftcard_outlined),
+                        title: const Text('Welcome & referral rewards'),
+                        subtitle: const Text(
+                          'Verified eligibility, points and expiry',
+                        ),
+                        onTap: () => Navigator.of(context).push(
+                          MaterialPageRoute<void>(
+                            builder: (_) =>
+                                RegistrationRewardsScreen(remote: rewards),
+                          ),
+                        ),
+                      ),
+                    if (widget.socialController?.socialCreatorRewards
+                        case final creator?)
+                      ListTile(
+                        key: const ValueKey('open-social-creator-rewards'),
+                        leading: const Icon(Icons.auto_awesome_outlined),
+                        title: Text(
+                          strings.creatorReward(CreatorRewardText.title),
+                        ),
+                        subtitle: Text(
+                          strings.creatorReward(
+                            CreatorRewardText.entryDescription,
+                          ),
+                        ),
+                        onTap: () => Navigator.of(context).push(
+                          MaterialPageRoute<void>(
+                            builder: (_) =>
+                                SocialCreatorRewardsScreen(remote: creator),
+                          ),
+                        ),
+                      ),
+                  ],
                 ),
-                onTap: _openIdentityProfile,
-              ),
-            ListTile(
-              leading: const Icon(Icons.location_on_outlined),
-              title: const Text('Saved addresses'),
-              subtitle: const Text('Manage serviceable delivery locations'),
-              onTap: widget.transactionController == null
-                  ? null
-                  : () => Navigator.of(context).push(
-                      MaterialPageRoute<void>(
-                        builder: (_) => CustomerAddressesScreen(
-                          controller: widget.transactionController!,
+              _CustomerAccountSection(
+                title: 'Settings and support',
+                children: [
+                  const FranchiseBankEntry(),
+                  ListTile(
+                    key: const ValueKey('customer-support'),
+                    leading: const Icon(Icons.help_outline),
+                    title: const Text('Help and support'),
+                    subtitle: const Text(
+                      'Orders, payments, returns and safety',
+                    ),
+                    onTap: _openSupport,
+                  ),
+                  if (widget.onPrivacyChoices != null)
+                    ListTile(
+                      key: const ValueKey('customer-consent-preferences'),
+                      leading: const Icon(Icons.tune_outlined),
+                      title: const Text('Privacy choices'),
+                      subtitle: const Text(
+                        'Account policies and optional permissions',
+                      ),
+                      onTap: widget.onPrivacyChoices,
+                    ),
+                  if (widget.accountPrivacyController != null)
+                    AccountPrivacyEntry(
+                      key: const ValueKey('customer-account-privacy'),
+                      controller: widget.accountPrivacyController!,
+                    ),
+                  if (widget.sessionManagementController != null)
+                    ListTile(
+                      key: const ValueKey('customer-signed-in-devices'),
+                      leading: const Icon(Icons.devices_outlined),
+                      title: const Text('Signed-in devices'),
+                      subtitle: const Text(
+                        'Review account sessions and sign out another device',
+                      ),
+                      onTap: () => Navigator.of(context).push(
+                        MaterialPageRoute<void>(
+                          builder: (_) => IdentitySessionManagementScreen(
+                            controller: widget.sessionManagementController!,
+                          ),
                         ),
                       ),
                     ),
-            ),
-            if (widget.transactionController != null)
-              ListTile(
-                key: const ValueKey('open-order-activity'),
-                leading: const Icon(Icons.receipt_long_outlined),
-                title: Text(strings.activityTitle),
-                subtitle: const Text(
-                  'Orders, tracking, returns and payment recovery',
-                ),
-                onTap: () =>
-                    setState(() => _destination = CustomerDestination.activity),
+                  if (widget.notificationPreferencesController != null)
+                    ListTile(
+                      key: const ValueKey('customer-notification-preferences'),
+                      leading: const Icon(Icons.notifications_outlined),
+                      title: const Text('Notification preferences'),
+                      subtitle: const Text(
+                        'Choose channels for orders, security and offers',
+                      ),
+                      onTap: () => Navigator.of(context).push(
+                        MaterialPageRoute<void>(
+                          builder: (_) => NotificationPreferencesScreen(
+                            controller:
+                                widget.notificationPreferencesController!,
+                          ),
+                        ),
+                      ),
+                    ),
+                  if (widget.appearancePreferencesController != null)
+                    ListTile(
+                      key: const ValueKey('customer-appearance-preferences'),
+                      leading: const Icon(Icons.contrast_outlined),
+                      title: const Text('Appearance and accessibility'),
+                      subtitle: const Text(
+                        'Language, theme, text size, motion and data usage',
+                      ),
+                      onTap: () => Navigator.of(context).push(
+                        MaterialPageRoute<void>(
+                          builder: (_) => AppearancePreferencesScreen(
+                            controller: widget.appearancePreferencesController!,
+                          ),
+                        ),
+                      ),
+                    ),
+                ],
               ),
-            if (widget.serviceBookingController != null)
-              ListTile(
-                leading: const Icon(Icons.home_repair_service_outlined),
-                title: const Text('Local service bookings'),
-                subtitle: const Text(
-                  'Appointments, start code and completion evidence',
-                ),
-                onTap: _openServices,
-              ),
-            ListTile(
-              key: const ValueKey('customer-support'),
-              leading: const Icon(Icons.help_outline),
-              title: const Text('Help and support'),
-              subtitle: const Text('Orders, payments, returns and safety'),
-              onTap: _openSupport,
-            ),
-            if (widget.accountPrivacyController != null) ...[
-              const Divider(),
-              ListTile(
-                key: const ValueKey('customer-account-privacy'),
-                leading: const Icon(Icons.privacy_tip_outlined),
-                title: const Text('Account privacy'),
-                subtitle: const Text(
-                  'Export your data or schedule account deletion',
-                ),
-                onTap: _openAccountPrivacy,
+              const SizedBox(height: Planext4uSpacing.x4),
+              OutlinedButton.icon(
+                onPressed: widget.onSignOut == null
+                    ? null
+                    : () async => widget.onSignOut!(),
+                icon: const Icon(Icons.logout),
+                label: const Text('Sign out'),
               ),
             ],
-            if (widget.sessionManagementController != null)
-              ListTile(
-                key: const ValueKey('customer-signed-in-devices'),
-                leading: const Icon(Icons.devices_outlined),
-                title: const Text('Signed-in devices'),
-                subtitle: const Text(
-                  'Review account sessions and sign out another device',
-                ),
-                onTap: () => Navigator.of(context).push(
-                  MaterialPageRoute<void>(
-                    builder: (_) => IdentitySessionManagementScreen(
-                      controller: widget.sessionManagementController!,
-                    ),
-                  ),
-                ),
-              ),
-            if (widget.notificationPreferencesController != null)
-              ListTile(
-                key: const ValueKey('customer-notification-preferences'),
-                leading: const Icon(Icons.notifications_outlined),
-                title: const Text('Notification preferences'),
-                subtitle: const Text(
-                  'Choose channels for orders, security and offers',
-                ),
-                onTap: () => Navigator.of(context).push(
-                  MaterialPageRoute<void>(
-                    builder: (_) => NotificationPreferencesScreen(
-                      controller: widget.notificationPreferencesController!,
-                    ),
-                  ),
-                ),
-              ),
-            if (widget.appearancePreferencesController != null)
-              ListTile(
-                key: const ValueKey('customer-appearance-preferences'),
-                leading: const Icon(Icons.contrast_outlined),
-                title: const Text('Appearance and accessibility'),
-                subtitle: const Text(
-                  'Language, theme, text size, motion and data usage',
-                ),
-                onTap: () => Navigator.of(context).push(
-                  MaterialPageRoute<void>(
-                    builder: (_) => AppearancePreferencesScreen(
-                      controller: widget.appearancePreferencesController!,
-                    ),
-                  ),
-                ),
-              ),
-            const SizedBox(height: Planext4uSpacing.x4),
-            OutlinedButton.icon(
-              onPressed: widget.onSignOut == null
-                  ? null
-                  : () async => widget.onSignOut!(),
-              icon: const Icon(Icons.logout),
-              label: const Text('Sign out'),
-            ),
-          ],
+          ),
         );
       }
       return Planext4uStatePanel(
@@ -687,44 +974,40 @@ class _CustomerHomeScreenState extends State<CustomerHomeScreen> {
       );
     }
     final state = widget.controller.state;
-    if (state.status == CatalogStatus.loading && state.home == null) {
-      return const Center(
-        child: Planext4uStatePanel(
-          state: Planext4uViewState.loading,
-          title: 'Loading your neighbourhood',
-          message: 'Finding available categories and services.',
+    final locations = widget.controller.locations;
+    if (state.home == null || state.status == CatalogStatus.empty) {
+      return _catalogState(switch (state.status) {
+        CatalogStatus.loading => const LinearProgressIndicator(
+          semanticsLabel: 'Loading your neighbourhood',
         ),
-      );
-    }
-    if (state.status == CatalogStatus.failure && state.home == null) {
-      return Center(
-        child: Planext4uStatePanel(
+        CatalogStatus.failure => Planext4uStatePanel(
           state: Planext4uViewState.error,
-          title: 'Couldn’t load home',
-          message: 'Try again to load nearby products and services.',
+          title: 'Couldn’t load nearby products',
+          message: 'Try again to see what’s available in your area.',
           actionLabel: strings.retry,
           onAction: widget.controller.loadHome,
         ),
-      );
-    }
-    if (state.status == CatalogStatus.empty || state.home == null) {
-      return Center(
-        child: Planext4uStatePanel(
+        _ => Planext4uStatePanel(
           state: Planext4uViewState.empty,
           title: 'Nothing nearby yet',
           message: 'Try a different serviceable location.',
           actionLabel: strings.retry,
           onAction: widget.controller.loadHome,
         ),
-      );
+      });
     }
     final home = state.home!;
-    final wideLayout = MediaQuery.sizeOf(context).width >= 720;
     final largeText = MediaQuery.textScalerOf(context).scale(1) > 1.15;
     return RefreshIndicator(
       onRefresh: widget.controller.loadHome,
       child: CustomScrollView(
+        physics: const AlwaysScrollableScrollPhysics(),
         slivers: [
+          if (locations != null &&
+              (locations.scope.requiresLocation || locations.failed))
+            SliverToBoxAdapter(
+              child: CatalogLocationControl(controller: locations),
+            ),
           if (state.status == CatalogStatus.offline ||
               home.projectionStatus != ProjectionStatus.fresh)
             SliverToBoxAdapter(
@@ -745,14 +1028,8 @@ class _CustomerHomeScreenState extends State<CustomerHomeScreen> {
               ),
             ),
           SliverToBoxAdapter(child: _homeModuleLauncher()),
-          ..._configuredHomeSlivers(
-            home,
-            strings,
-            wideLayout: wideLayout,
-            largeText: largeText,
-          ),
-          if (widget.phase5Controller != null)
-            SliverToBoxAdapter(child: _communityLauncher()),
+          ..._configuredHomeSlivers(home, strings, largeText: largeText),
+          const SliverToBoxAdapter(child: SizedBox(height: 16)),
         ],
       ),
     );
@@ -761,7 +1038,6 @@ class _CustomerHomeScreenState extends State<CustomerHomeScreen> {
   List<Widget> _configuredHomeSlivers(
     CustomerHomeProjection home,
     Planext4uLocalizations strings, {
-    required bool wideLayout,
     required bool largeText,
   }) {
     final configured = normalizeCustomerHomeSections(widget.homeSections);
@@ -780,20 +1056,39 @@ class _CustomerHomeScreenState extends State<CustomerHomeScreen> {
               Planext4uSpacing.x3,
             ),
             sliver: SliverToBoxAdapter(
-              child: Planext4uCampaignHero(
+              child: Card(
                 key: ValueKey('home-section-${section.id}'),
-                title: _homeSectionTitle(
-                  section,
-                  strings,
-                  fallback: 'Smart shopping, everyday.',
+                margin: EdgeInsets.zero,
+                color: Theme.of(context).colorScheme.primaryContainer,
+                child: ListTile(
+                  contentPadding: const EdgeInsets.fromLTRB(12, 6, 8, 6),
+                  leading: const SizedBox.square(
+                    dimension: 52,
+                    child: ClipRRect(
+                      borderRadius: BorderRadius.all(Radius.circular(10)),
+                      child: Planext4uEditorialImage(tile: 0),
+                    ),
+                  ),
+                  title: Text(
+                    _homeSectionTitle(
+                      section,
+                      strings,
+                      fallback: 'Shop nearby',
+                    ),
+                  ),
+                  subtitle: section.displaySubtitle.isEmpty
+                      ? null
+                      : Text(section.displaySubtitle),
+                  trailing: section.actionRoute.isEmpty
+                      ? null
+                      : IconButton(
+                          tooltip: section.actionLabel.isEmpty
+                              ? strings.shopTitle
+                              : section.actionLabel,
+                          onPressed: _homeRouteAction(section.actionRoute),
+                          icon: const Icon(Icons.arrow_forward_rounded),
+                        ),
                 ),
-                subtitle: section.displaySubtitle.isEmpty
-                    ? 'Everything you need from trusted local sellers.'
-                    : section.displaySubtitle,
-                actionLabel: section.actionLabel.isEmpty
-                    ? null
-                    : section.actionLabel,
-                onAction: _homeRouteAction(section.actionRoute),
               ),
             ),
           )
@@ -806,63 +1101,23 @@ class _CustomerHomeScreenState extends State<CustomerHomeScreen> {
               Planext4uSpacing.x4,
             ),
             sliver: SliverToBoxAdapter(
-              child: Planext4uBenefitStrip(
+              child: Planext4uCompactBenefits(
                 key: ValueKey('home-section-${section.id}'),
-                items: _homeBenefitItems(section),
+                items: [
+                  for (final item in _homeBenefitItems(section))
+                    (
+                      title: item.title,
+                      subtitle: item.subtitle,
+                      icon: item.icon,
+                      onTap: item.onTap,
+                    ),
+                ],
               ),
             ),
           )
-        else if (section.kind == 'CATEGORY_GRID')
-          SliverPadding(
-            padding: const EdgeInsets.all(Planext4uSpacing.x4),
-            sliver: SliverList.list(
-              children: [
-                Text(
-                  _homeSectionTitle(
-                    section,
-                    strings,
-                    fallback: strings.categories,
-                  ),
-                  style: Theme.of(context).textTheme.titleLarge,
-                ),
-                const SizedBox(height: Planext4uSpacing.x3),
-                SizedBox(
-                  height: 48,
-                  child: ListView.separated(
-                    scrollDirection: Axis.horizontal,
-                    itemCount:
-                        home.categories.length +
-                        (widget.serviceBookingController == null ? 0 : 1),
-                    separatorBuilder: (_, _) =>
-                        const SizedBox(width: Planext4uSpacing.x2),
-                    itemBuilder: (context, index) {
-                      if (widget.serviceBookingController != null &&
-                          index == 0) {
-                        return ActionChip(
-                          key: const ValueKey('local-services'),
-                          avatar: const Icon(
-                            Icons.home_repair_service_outlined,
-                            size: 18,
-                          ),
-                          label: const Text('Local services'),
-                          onPressed: _openServices,
-                        );
-                      }
-                      final categoryIndex =
-                          index -
-                          (widget.serviceBookingController == null ? 0 : 1);
-                      return ActionChip(
-                        avatar: const Icon(Icons.category_outlined, size: 18),
-                        label: Text(home.categories[categoryIndex].name),
-                        onPressed: () => setState(
-                          () => _destination = CustomerDestination.explore,
-                        ),
-                      );
-                    },
-                  ),
-                ),
-              ],
-            ),
+        else if (section.kind == 'CATEGORY_GRID' && home.categories.isNotEmpty)
+          SliverToBoxAdapter(
+            child: _homeCategories(home.categories, section, strings),
           )
         else if (section.kind == 'SERVICE_RAIL' &&
             section.collectionId.isNotEmpty &&
@@ -912,110 +1167,45 @@ class _CustomerHomeScreenState extends State<CustomerHomeScreen> {
               ),
             ),
           )
-        else if (section.kind == 'FEATURED_ITEMS' ||
-            section.kind == 'BESTSELLERS') ...[
-          SliverPadding(
-            padding: const EdgeInsets.fromLTRB(
-              Planext4uSpacing.x4,
-              Planext4uSpacing.x2,
-              Planext4uSpacing.x4,
-              Planext4uSpacing.x3,
-            ),
-            sliver: SliverToBoxAdapter(
-              child: Text(
-                _homeSectionTitle(section, strings, fallback: strings.featured),
-                style: Theme.of(context).textTheme.titleLarge,
-              ),
+        else if ((section.kind == 'FEATURED_ITEMS' ||
+                section.kind == 'BESTSELLERS') &&
+            home.featuredItems.isNotEmpty) ...[
+          SliverToBoxAdapter(
+            child: _storefrontHeading(
+              _homeSectionTitle(section, strings, fallback: strings.featured),
+              browseLabel: strings.shopTitle,
             ),
           ),
           SliverPadding(
-            padding: const EdgeInsets.fromLTRB(
-              Planext4uSpacing.x4,
-              0,
-              Planext4uSpacing.x4,
-              Planext4uSpacing.x6,
+            padding: const EdgeInsets.symmetric(
+              horizontal: Planext4uSpacing.x4,
             ),
-            sliver: SliverGrid.builder(
-              gridDelegate: SliverGridDelegateWithFixedCrossAxisCount(
-                crossAxisCount: wideLayout ? 3 : 2,
-                crossAxisSpacing: Planext4uSpacing.x3,
-                mainAxisSpacing: Planext4uSpacing.x3,
-                childAspectRatio: wideLayout
-                    ? (textScale >= 1.8 ? 0.48 : (largeText ? 0.60 : 0.68))
-                    : (textScale >= 1.8 ? 0.36 : (largeText ? 0.46 : 0.52)),
-              ),
-              itemCount: home.featuredItems.length,
-              itemBuilder: (context, index) {
-                final item = home.featuredItems[index];
-                return Planext4uProductCard(
-                  name: item.name,
-                  vendor: item.summary,
-                  price: item.price.display(),
-                  status: item.available ? 'Available' : 'Unavailable',
-                  available: item.available,
-                  onAddToCart: _homeCartVariant(item) == null
-                      ? null
-                      : () => _addHomeItemToCart(item),
-                  onPressed: item.available
-                      ? () {
-                          if (widget.onItemSelected != null) {
-                            widget.onItemSelected!(item);
-                          } else {
-                            _openProduct(item.id);
-                          }
-                        }
-                      : null,
-                );
-              },
+            sliver: StorefrontProductGrid(
+              items: home.featuredItems,
+              buildCard: _homeProductCard,
             ),
           ),
         ] else if (section.kind == 'RECOMMENDATIONS' &&
-            home.recommendations.isNotEmpty)
+            home.recommendations.isNotEmpty) ...[
           SliverToBoxAdapter(
-            child: Padding(
-              padding: const EdgeInsets.fromLTRB(
-                Planext4uSpacing.x4,
-                0,
-                Planext4uSpacing.x4,
-                Planext4uSpacing.x5,
-              ),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Planext4uSectionHeader(
-                    title: _homeSectionTitle(
-                      section,
-                      strings,
-                      fallback: 'Recommended for you',
-                    ),
-                  ),
-                  const SizedBox(height: Planext4uSpacing.x2),
-                  Planext4uHorizontalRail(
-                    semanticLabel: 'Recommended items',
-                    height: textScale >= 1.8 ? 480 : (largeText ? 400 : 344),
-                    itemWidth: textScale >= 1.8 ? 256 : 224,
-                    children: [
-                      for (final item in home.recommendations)
-                        Planext4uProductCard(
-                          name: item.name,
-                          vendor: item.sellerName ?? item.summary,
-                          price: item.price.display(),
-                          status: item.available ? 'Available' : 'Unavailable',
-                          available: item.available,
-                          onAddToCart: _homeCartVariant(item) == null
-                              ? null
-                              : () => _addHomeItemToCart(item),
-                          onPressed: item.available
-                              ? () => _openProduct(item.id)
-                              : null,
-                        ),
-                    ],
-                  ),
-                ],
+            child: _storefrontHeading(
+              _homeSectionTitle(
+                section,
+                strings,
+                fallback: 'Recommended for you',
               ),
             ),
-          )
-        else if (section.kind == 'LEADERBOARD' && home.leaderboard.isNotEmpty)
+          ),
+          SliverPadding(
+            padding: const EdgeInsets.symmetric(
+              horizontal: Planext4uSpacing.x4,
+            ),
+            sliver: StorefrontProductGrid(
+              items: home.recommendations,
+              buildCard: _homeProductCard,
+            ),
+          ),
+        ] else if (section.kind == 'LEADERBOARD' && home.leaderboard.isNotEmpty)
           SliverToBoxAdapter(
             child: Padding(
               padding: const EdgeInsets.fromLTRB(
@@ -1145,6 +1335,26 @@ class _CustomerHomeScreenState extends State<CustomerHomeScreen> {
     ]);
   }
 
+  Widget _catalogState(Widget child) {
+    final locations = widget.controller.locations;
+    return RefreshIndicator(
+      onRefresh: widget.controller.loadHome,
+      child: ListView(
+        physics: const AlwaysScrollableScrollPhysics(),
+        children: [
+          if (locations != null &&
+              (locations.scope.requiresLocation || locations.failed))
+            CatalogLocationControl(controller: locations),
+          _homeModuleLauncher(),
+          Padding(
+            padding: const EdgeInsets.all(Planext4uSpacing.x4),
+            child: child,
+          ),
+        ],
+      ),
+    );
+  }
+
   Widget _serviceCollectionRail(
     HomeSectionConfig section,
     CatalogServiceCollection collection,
@@ -1169,7 +1379,7 @@ class _CustomerHomeScreenState extends State<CustomerHomeScreen> {
               ? null
               : section.displaySubtitle,
           actionLabel: canOpen ? 'View all' : null,
-          onAction: canOpen ? _openServices : null,
+          onAction: canOpen ? _selectServices : null,
         ),
         const SizedBox(height: Planext4uSpacing.x2),
         Planext4uHorizontalRail(
@@ -1181,7 +1391,7 @@ class _CustomerHomeScreenState extends State<CustomerHomeScreen> {
               _CatalogServiceCollectionCard(
                 key: ValueKey('service-collection-${item.serviceId}'),
                 item: item,
-                onPressed: item.serviceable && canOpen ? _openServices : null,
+                onPressed: item.serviceable && canOpen ? _selectServices : null,
               ),
           ],
         ),
@@ -1200,16 +1410,14 @@ class _CustomerHomeScreenState extends State<CustomerHomeScreen> {
   };
 
   VoidCallback? _homeRouteAction(String route) => switch (route) {
-    '/app/catalog' when widget.marketplaceController != null => () => setState(
-      () => _destination = CustomerDestination.explore,
-    ),
+    '/app/catalog' when widget.marketplaceController != null => _openExplore,
     '/app/orders' when widget.transactionController != null => () => setState(
       () => _destination = CustomerDestination.activity,
     ),
     '/app/services'
         when widget.serviceBookingController != null &&
             widget.transactionController != null =>
-      _openServices,
+      _selectServices,
     '/app/food' when widget.foodController != null => () => setState(
       () => _destination = CustomerDestination.food,
     ),
@@ -1227,45 +1435,36 @@ class _CustomerHomeScreenState extends State<CustomerHomeScreen> {
   };
 
   Widget _homeModuleLauncher() {
+    final strings = Planext4uLocalizations.of(context);
     final modules =
         <({String key, String label, IconData icon, VoidCallback? onTap})>[
           (
             key: 'shop',
-            label: 'Shop',
+            label: strings.shopTitle,
             icon: Icons.shopping_bag_outlined,
-            onTap: widget.marketplaceController == null
-                ? null
-                : () => setState(
-                    () => _destination = CustomerDestination.explore,
-                  ),
-          ),
-          (
-            key: 'socio',
-            label: 'Socio',
-            icon: Icons.people_alt_outlined,
-            onTap: widget.socialController == null ? null : _openSocial,
-          ),
-          (
-            key: 'services',
-            label: 'Services',
-            icon: Icons.home_repair_service_outlined,
-            onTap:
-                widget.serviceBookingController == null ||
-                    widget.transactionController == null
-                ? null
-                : () => _openServices(),
+            onTap: widget.marketplaceController == null ? null : _openExplore,
           ),
           (
             key: 'food',
-            label: 'Food',
+            label: strings.foodTitle,
             icon: Icons.restaurant_outlined,
             onTap: widget.foodController == null
                 ? null
                 : () => setState(() => _destination = CustomerDestination.food),
           ),
           (
+            key: 'services',
+            label: strings.servicesTitle,
+            icon: Icons.home_repair_service_outlined,
+            onTap:
+                widget.serviceBookingController == null ||
+                    widget.transactionController == null
+                ? null
+                : _selectServices,
+          ),
+          (
             key: 'homes',
-            label: 'Homes',
+            label: strings.homesTitle,
             icon: Icons.home_work_outlined,
             onTap: widget.phase5Controller == null
                 ? null
@@ -1273,82 +1472,217 @@ class _CustomerHomeScreenState extends State<CustomerHomeScreen> {
           ),
           (
             key: 'classifieds',
-            label: 'Classifieds',
+            label: strings.classifiedsTitle,
             icon: Icons.sell_outlined,
             onTap: widget.phase5Controller == null
                 ? null
                 : () => _openCommunity(2),
           ),
           (
+            key: 'socio',
+            label: strings.socioTitle,
+            icon: Icons.people_alt_outlined,
+            onTap:
+                widget.socialController != null ||
+                    widget.phase5Controller != null
+                ? () => _selectBottomDestination(CustomerDestination.socio)
+                : null,
+          ),
+          (
             key: 'emergency',
-            label: 'Emergency',
+            label: strings.emergencyTitle,
             icon: Icons.emergency_outlined,
             onTap: widget.phase5Controller == null
                 ? null
                 : () => _openCommunity(3),
           ),
         ];
-    final textScale = MediaQuery.textScalerOf(context).scale(1);
-    final largeText = textScale > 1.15;
-    return Semantics(
-      container: true,
-      label: 'Planext4u services',
-      child: Padding(
-        padding: const EdgeInsets.fromLTRB(
-          Planext4uSpacing.x4,
-          Planext4uSpacing.x4,
-          Planext4uSpacing.x4,
-          Planext4uSpacing.x2,
-        ),
-        child: SizedBox(
-          height: textScale >= 1.8 ? 176 : (largeText ? 140 : 108),
-          child: ListView.separated(
-            scrollDirection: Axis.horizontal,
-            itemCount: modules.length,
-            separatorBuilder: (_, _) =>
-                const SizedBox(width: Planext4uSpacing.x2),
-            itemBuilder: (context, index) {
-              final module = modules[index];
-              final enabled = module.onTap != null;
-              return Semantics(
-                button: true,
-                enabled: enabled,
-                label: module.label,
-                child: Opacity(
-                  opacity: enabled ? 1 : 0.48,
-                  child: Card(
-                    clipBehavior: Clip.antiAlias,
-                    child: InkWell(
-                      key: ValueKey('home-module-${module.key}'),
-                      onTap: module.onTap,
-                      child: SizedBox(
-                        width: textScale >= 1.8 ? 112 : 88,
-                        child: Padding(
-                          padding: const EdgeInsets.all(Planext4uSpacing.x2),
-                          child: Column(
-                            mainAxisAlignment: MainAxisAlignment.center,
-                            children: [
-                              Icon(module.icon, size: 30),
-                              const SizedBox(height: Planext4uSpacing.x2),
-                              Text(
-                                module.label,
-                                maxLines: 2,
-                                overflow: TextOverflow.ellipsis,
-                                textAlign: TextAlign.center,
-                                style: Theme.of(context).textTheme.labelLarge,
-                              ),
-                            ],
-                          ),
+    final shop = modules.first;
+    final emergency = modules.last;
+    final shopEntry = switch (shop.onTap) {
+      final openShop? => Planext4uNeighbourhoodHero(
+        actionKey: const ValueKey('home-module-shop'),
+        title: strings.exploreNearby,
+        actionLabel: shop.label,
+        onAction: openShop,
+      ),
+      null => Planext4uSectionHeader(title: strings.exploreNearby),
+    };
+    final primary = modules
+        .where(
+          (module) =>
+              (module.key == 'food' || module.key == 'services') &&
+              module.onTap != null,
+        )
+        .toList(growable: false);
+    final shortcuts = modules
+        .where(
+          (module) =>
+              const {'homes', 'classifieds', 'socio'}.contains(module.key) &&
+              module.onTap != null,
+        )
+        .toList(growable: false);
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    return Padding(
+      padding: const EdgeInsets.fromLTRB(16, 10, 16, 16),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          shopEntry,
+          const SizedBox(height: 10),
+          if (primary.isNotEmpty) ...[
+            LayoutBuilder(
+              builder: (context, constraints) {
+                const gap = 8.0;
+                final scale = MediaQuery.textScalerOf(context).scale(1);
+                final columns = constraints.maxWidth >= 274 && scale < 1.55
+                    ? primary.length
+                    : 1;
+                final width =
+                    (constraints.maxWidth - gap * (columns - 1)) / columns;
+                return Wrap(
+                  spacing: gap,
+                  runSpacing: gap,
+                  children: [
+                    for (final module in primary)
+                      SizedBox(
+                        width: width,
+                        child: _CustomerPrimaryLink(
+                          key: ValueKey('home-module-${module.key}'),
+                          label: module.label,
+                          icon: module.icon,
+                          food: module.key == 'food',
+                          onTap: module.onTap!,
                         ),
                       ),
-                    ),
-                  ),
+                  ],
+                );
+              },
+            ),
+            const SizedBox(height: 10),
+          ],
+          if (shortcuts.isNotEmpty)
+            LayoutBuilder(
+              builder: (context, constraints) {
+                final scale = MediaQuery.textScalerOf(context).scale(1);
+                final columns = (constraints.maxWidth / (80 * scale))
+                    .floor()
+                    .clamp(1, shortcuts.length);
+                const gap = 6.0;
+                final width =
+                    (constraints.maxWidth - gap * (columns - 1)) / columns;
+                return Wrap(
+                  spacing: gap,
+                  runSpacing: gap,
+                  children: [
+                    for (final module in shortcuts)
+                      SizedBox(
+                        width: width,
+                        child: _CustomerQuickLink(
+                          key: ValueKey('home-module-${module.key}'),
+                          label: module.label,
+                          icon: module.icon,
+                          onTap: module.onTap!,
+                          background: colors.surfaceContainerLow,
+                          foreground: colors.primary,
+                        ),
+                      ),
+                  ],
+                );
+              },
+            ),
+          if (emergency.onTap case final openEmergency?) ...[
+            const SizedBox(height: 8),
+            Material(
+              color: Colors.transparent,
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(Planext4uRadii.control),
+              ),
+              clipBehavior: Clip.antiAlias,
+              child: ListTile(
+                key: const ValueKey('home-module-emergency'),
+                contentPadding: const EdgeInsets.symmetric(horizontal: 4),
+                leading: Planext4uIconTile(
+                  emergency.icon,
+                  size: 34,
+                  background: colors.errorContainer,
+                  foreground: colors.onErrorContainer,
                 ),
+                title: Text(emergency.label),
+                trailing: const Icon(Icons.chevron_right_rounded),
+                onTap: openEmergency,
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
+  }
+
+  Widget _homeProductCard(CatalogItem item) => StorefrontProductCard(
+    item: item,
+    onAdd: _homeCartVariant(item) == null
+        ? null
+        : () => _addHomeItemToCart(item),
+    onOpen: () {
+      if (widget.onItemSelected case final selected?) {
+        selected(item);
+      } else {
+        _openProduct(item.id);
+      }
+    },
+  );
+
+  Widget _storefrontHeading(String title, {String? browseLabel}) => Padding(
+    padding: const EdgeInsets.fromLTRB(16, 8, 16, 8),
+    child: Row(
+      children: [
+        Expanded(
+          child: Text(title, style: Theme.of(context).textTheme.titleLarge),
+        ),
+        if (browseLabel != null && widget.marketplaceController != null)
+          TextButton(onPressed: _openExplore, child: Text(browseLabel)),
+      ],
+    ),
+  );
+
+  Widget _homeCategories(
+    List<CatalogCategory> categories,
+    HomeSectionConfig section,
+    Planext4uLocalizations strings,
+  ) {
+    final marketplace = widget.marketplaceController;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        _storefrontHeading(
+          _homeSectionTitle(section, strings, fallback: strings.categories),
+        ),
+        SizedBox(
+          height: MediaQuery.textScalerOf(context).scale(1) >= 1.6 ? 122 : 96,
+          child: ListView.separated(
+            padding: const EdgeInsets.symmetric(
+              horizontal: Planext4uSpacing.x4,
+            ),
+            scrollDirection: Axis.horizontal,
+            itemCount: categories.length,
+            separatorBuilder: (context, index) => const SizedBox(width: 8),
+            itemBuilder: (context, index) {
+              final category = categories[index];
+              return StorefrontCategoryTile(
+                category: category,
+                onTap: marketplace == null
+                    ? null
+                    : () {
+                        _openExplore();
+                        marketplace.selectCategory(category.id, query: '');
+                      },
               );
             },
           ),
         ),
-      ),
+      ],
     );
   }
 
@@ -1361,6 +1695,16 @@ class _CustomerHomeScreenState extends State<CustomerHomeScreen> {
   }
 
   Future<void> _addHomeItemToCart(CatalogItem item) async {
+    final catalog = widget.controller;
+    final revision = catalog.locations?.scope.revision;
+    final home = catalog.state.home;
+    if (home == null ||
+        ![
+          ...home.featuredItems,
+          ...home.recommendations,
+        ].any((v) => identical(v, item))) {
+      return;
+    }
     final cart = widget.cartController;
     final variant = _homeCartVariant(item);
     if (cart == null || variant == null) return;
@@ -1380,7 +1724,12 @@ class _CustomerHomeScreenState extends State<CustomerHomeScreen> {
       return;
     }
     final added = await cart.setItem(variant.id, currentQuantity + 1);
-    if (!mounted) return;
+    if (!mounted ||
+        !identical(catalog, widget.controller) ||
+        !identical(cart, widget.cartController) ||
+        revision != catalog.locations?.scope.revision) {
+      return;
+    }
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
         content: Text(
@@ -1439,69 +1788,45 @@ class _CustomerHomeScreenState extends State<CustomerHomeScreen> {
     if (social == null) return;
     Navigator.of(context).push(
       MaterialPageRoute<void>(
-        builder: (_) =>
-            CustomerSocialScreen(controller: social, initialPostId: postId),
+        builder: (_) => _socialScreen(social, postId: postId),
       ),
     );
   }
 
-  Widget _communityLauncher() => Padding(
-    padding: const EdgeInsets.fromLTRB(
-      Planext4uSpacing.x4,
-      0,
-      Planext4uSpacing.x4,
-      Planext4uSpacing.x6,
-    ),
-    child: Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        Text('Community', style: Theme.of(context).textTheme.titleLarge),
-        const SizedBox(height: Planext4uSpacing.x2),
-        GridView.count(
-          shrinkWrap: true,
-          physics: const NeverScrollableScrollPhysics(),
-          crossAxisCount: 2,
-          childAspectRatio: 2.4,
-          crossAxisSpacing: 8,
-          mainAxisSpacing: 8,
-          children: [
-            _module('Socio+', Icons.people_alt_outlined, 0),
-            _module('Homes', Icons.home_work_outlined, 1),
-            _module('Classifieds', Icons.sell_outlined, 2),
-            _module('Emergency', Icons.emergency_outlined, 3),
-          ],
-        ),
-      ],
-    ),
-  );
-  Widget _module(String label, IconData icon, int tab) => Card(
-    child: InkWell(
-      key: ValueKey('community-$tab'),
-      onTap: () => _openCommunity(tab),
-      borderRadius: BorderRadius.circular(12),
-      child: Row(
-        mainAxisAlignment: MainAxisAlignment.center,
-        children: [
-          Icon(icon),
-          const SizedBox(width: 8),
-          Flexible(
-            child: Text(
-              label,
-              style: const TextStyle(fontWeight: FontWeight.w600),
-            ),
-          ),
-        ],
-      ),
-    ),
-  );
-  void _openCommunity(int tab) {
+  Widget _socialScreen(SocialController social, {String? postId}) =>
+      CustomerSocialScreen(
+        controller: social,
+        advertisementBuilder: widget.advertisementBuilder,
+        initialPostId: postId,
+        onMessageRecipient: widget.phase5Controller == null
+            ? null
+            : _openRecipientConversation,
+        onOpenCommunity: widget.phase5Controller == null
+            ? null
+            : () => _openCommunity(0),
+      );
+
+  Future<void> _openRecipientConversation(SocialRecipientEntry entry) async {
     final controller = widget.phase5Controller;
     if (controller == null) return;
-    Navigator.of(context).push(
+    final conversation = await controller.openRecipient(entry);
+    if (!mounted) return;
+    if (conversation == null) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            controller.state.message ??
+                'Messaging is currently unavailable. Please retry.',
+          ),
+        ),
+      );
+      return;
+    }
+    await Navigator.of(context).push(
       MaterialPageRoute<void>(
-        builder: (_) => CustomerCommunityHubScreen(
+        builder: (_) => CustomerConversationScreen(
           controller: controller,
-          initialTab: tab,
+          conversation: conversation,
           mediaCoordinator: widget.communityMediaCoordinator,
           rtcProviderFactory: widget.socialRtcProviderFactory,
         ),
@@ -1509,35 +1834,281 @@ class _CustomerHomeScreenState extends State<CustomerHomeScreen> {
     );
   }
 
-  Future<void> _openServices() async {
+  void _openCommunity(int tab) {
+    final controller = widget.phase5Controller;
+    if (controller == null) return;
+    Navigator.of(context).push(
+      MaterialPageRoute<void>(
+        builder: (_) => _communityScreen(controller, tab),
+      ),
+    );
+  }
+
+  Widget _communityScreen(Phase5Controller controller, int tab) =>
+      CustomerCommunityHubScreen(
+        controller: controller,
+        advertisementBuilder: widget.advertisementBuilder,
+        initialTab: tab,
+        mediaCoordinator: widget.communityMediaCoordinator,
+        rtcProviderFactory: widget.socialRtcProviderFactory,
+      );
+
+  String? get _servicePostalCode {
     final bookings = widget.serviceBookingController;
     final transactions = widget.transactionController;
-    if (bookings == null || transactions == null) return;
-    if (transactions.state.addresses.isEmpty) {
-      await transactions.loadCheckout();
+    if (bookings == null ||
+        bookings.isDisposed ||
+        transactions == null ||
+        transactions.isDisposed) {
+      return null;
     }
-    if (!mounted) return;
-    final addresses = transactions.state.addresses
-        .where((value) => value.serviceable)
-        .toList(growable: false);
-    if (addresses.isEmpty) {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('Add a serviceable address before booking a service.'),
-        ),
-      );
-      return;
-    }
-    final address = addresses.firstWhere(
-      (value) => value.isDefault,
-      orElse: () => addresses.first,
+    final location = widget.controller.locations?.scope.location;
+    if (location != null) return location.postalCode;
+    final addresses = transactions.state.addresses.where(
+      (address) => address.serviceable,
     );
-    await Navigator.of(context).push(
-      MaterialPageRoute<void>(
-        builder: (_) => ServiceBookingScreen(
-          controller: bookings,
-          postalCode: address.postalCode,
-          paymentLauncher: widget.paymentLauncher,
+    if (addresses.isEmpty) return null;
+    return addresses
+        .firstWhere(
+          (address) => address.isDefault,
+          orElse: () => addresses.first,
+        )
+        .postalCode;
+  }
+
+  void _selectServices() {
+    if (_destination == CustomerDestination.services) return;
+    setState(() => _destination = CustomerDestination.services);
+    final transactions = widget.transactionController;
+    final bookings = widget.serviceBookingController;
+    if (bookings != null &&
+        !bookings.isDisposed &&
+        transactions != null &&
+        !transactions.isDisposed &&
+        _servicePostalCode == null &&
+        transactions.state.addresses.isEmpty &&
+        transactions.state.status != TransactionStatus.loading) {
+      transactions.loadCheckout();
+    }
+  }
+
+  Widget _servicesTab() {
+    final bookings = widget.serviceBookingController;
+    final transactions = widget.transactionController;
+    if (bookings == null ||
+        bookings.isDisposed ||
+        transactions == null ||
+        transactions.isDisposed) {
+      return const Planext4uStatePanel(
+        state: Planext4uViewState.empty,
+        title: 'Services are unavailable',
+        message: 'Check back to browse nearby professionals.',
+      );
+    }
+    final postalCode = _servicePostalCode;
+    if (postalCode != null) {
+      return ServiceBookingScreen(
+        controller: bookings,
+        advertisementBuilder: widget.advertisementBuilder,
+        postalCode: postalCode,
+        initialViewerAddressId:
+            widget.controller.locations?.scope.location?.addressId,
+        paymentLauncher: widget.paymentLauncher,
+      );
+    }
+    if (transactions.state.status == TransactionStatus.loading) {
+      return const Planext4uStatePanel(
+        state: Planext4uViewState.loading,
+        title: 'Finding your service location',
+        message: 'Checking your saved addresses.',
+      );
+    }
+    return Planext4uStatePanel(
+      state: Planext4uViewState.empty,
+      title: 'Choose a service location',
+      message:
+          'Use a serviceable address to see professionals and available times nearby.',
+      actionLabel: 'Saved addresses',
+      onAction: () => Navigator.of(context).push(
+        MaterialPageRoute<void>(
+          builder: (_) => CustomerAddressesScreen(controller: transactions),
+        ),
+      ),
+    );
+  }
+}
+
+class _CustomerAccountSection extends StatelessWidget {
+  const _CustomerAccountSection({required this.title, required this.children});
+
+  final String title;
+  final List<Widget> children;
+
+  @override
+  Widget build(BuildContext context) => Padding(
+    padding: const EdgeInsets.only(bottom: Planext4uSpacing.x5),
+    child: Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        Planext4uSectionHeader(title: title),
+        const SizedBox(height: Planext4uSpacing.x2),
+        Material(
+          color: Theme.of(context).colorScheme.surface,
+          borderRadius: BorderRadius.circular(16),
+          clipBehavior: Clip.antiAlias,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: ListTile.divideTiles(
+              context: context,
+              tiles: children,
+            ).toList(),
+          ),
+        ),
+      ],
+    ),
+  );
+}
+
+class _CustomerPrimaryLink extends StatelessWidget {
+  const _CustomerPrimaryLink({
+    required this.label,
+    required this.icon,
+    required this.food,
+    required this.onTap,
+    super.key,
+  });
+
+  final String label;
+  final IconData icon;
+  final bool food;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    final foreground = food
+        ? colors.onTertiaryContainer
+        : colors.onPrimaryContainer;
+    return LayoutBuilder(
+      builder: (context, constraints) {
+        final scale = MediaQuery.textScalerOf(context).scale(1);
+        final showArt =
+            constraints.maxWidth >= 132 &&
+            scale < 1.35 &&
+            !Planext4uExperiencePolicy.dataSaverOf(context);
+        final background = food
+            ? colors.tertiaryContainer
+            : colors.primaryContainer;
+        final shape = RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(Planext4uRadii.card),
+        );
+        return Material(
+          color: background,
+          shape: shape,
+          clipBehavior: Clip.antiAlias,
+          child: InkWell(
+            onTap: onTap,
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                if (showArt)
+                  SizedBox(
+                    height: (constraints.maxWidth * .42).clamp(64, 126),
+                    child: ExcludeSemantics(
+                      child: food
+                          ? Image.asset(
+                              'assets/images/nearby-kitchens-v1.jpg',
+                              package: 'planext4u_design_system',
+                              fit: BoxFit.cover,
+                            )
+                          : const Planext4uEditorialImage(tile: 2),
+                    ),
+                  ),
+                Padding(
+                  padding: const EdgeInsetsDirectional.fromSTEB(12, 12, 10, 12),
+                  child: Row(
+                    children: [
+                      if (!showArt) ...[
+                        ExcludeSemantics(
+                          child: Icon(icon, size: 20, color: foreground),
+                        ),
+                        const SizedBox(width: 8),
+                      ],
+                      Expanded(
+                        child: Text(
+                          label,
+                          style: theme.textTheme.titleSmall?.copyWith(
+                            color: foreground,
+                          ),
+                        ),
+                      ),
+                      const SizedBox(width: 4),
+                      ExcludeSemantics(
+                        child: Icon(
+                          Icons.arrow_forward_rounded,
+                          size: 17,
+                          color: foreground,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ),
+        );
+      },
+    );
+  }
+}
+
+class _CustomerQuickLink extends StatelessWidget {
+  const _CustomerQuickLink({
+    required this.label,
+    required this.icon,
+    required this.onTap,
+    required this.background,
+    required this.foreground,
+    super.key,
+  });
+
+  final String label;
+  final IconData icon;
+  final VoidCallback onTap;
+  final Color background;
+  final Color foreground;
+
+  @override
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    return Semantics(
+      button: true,
+      child: Material(
+        color: Colors.transparent,
+        borderRadius: BorderRadius.circular(16),
+        child: InkWell(
+          onTap: onTap,
+          borderRadius: BorderRadius.circular(16),
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 2, vertical: 6),
+            child: Column(
+              children: [
+                Planext4uIconTile(
+                  icon,
+                  size: 43,
+                  background: background,
+                  foreground: foreground,
+                ),
+                const SizedBox(height: 5),
+                Text(
+                  label,
+                  textAlign: TextAlign.center,
+                  style: theme.textTheme.labelLarge?.copyWith(fontSize: 12),
+                ),
+              ],
+            ),
+          ),
         ),
       ),
     );

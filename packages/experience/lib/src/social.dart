@@ -1,5 +1,11 @@
 import 'package:flutter/foundation.dart';
 import 'package:planext4u_api_client/planext4u_api_client.dart';
+import 'social_library.dart';
+import 'social_recipients.dart';
+import 'social_profile_owner.dart';
+import 'social_avatar.dart';
+import 'social_visual.dart';
+import 'social_creator.dart';
 
 enum SocialExperienceStatus { idle, loading, ready, submitting, failure }
 
@@ -15,12 +21,14 @@ final class SocialProfile {
     required this.allowedActions,
     this.followerCount = 0,
     this.followingCount = 0,
+    this.avatarAssetId = '',
   });
 
   factory SocialProfile.fromJson(Object? value) {
     final json = _socialObject(value, 'social profile');
     return SocialProfile(
       id: _socialString(json, 'id'),
+      avatarAssetId: _socialOptionalString(json, 'avatar_asset_id'),
       handle: _socialString(json, 'handle'),
       displayName: _socialString(json, 'display_name'),
       bio: _socialOptionalString(json, 'bio'),
@@ -34,6 +42,7 @@ final class SocialProfile {
   }
 
   final String id;
+  final String avatarAssetId;
   final String handle;
   final String displayName;
   final String bio;
@@ -202,10 +211,32 @@ abstract interface class SocialRelationshipRemote {
   Future<SocialProfile> setRelationship(String id, String action);
 }
 
-final class SocialApi implements SocialRemote, SocialRelationshipRemote {
+final class SocialApi
+    implements
+        SocialRemote,
+        SocialRelationshipRemote,
+        SocialLibraryProvider,
+        SocialOwnerProfileProvider,
+        SocialAvatarReaderProvider,
+        SocialVisualProvider,
+        SocialRecipientProvider,
+        SocialCreatorProvider {
   const SocialApi(this._client);
 
   final ApiClient _client;
+  @override
+  SocialCreatorRemote get socialCreatorRewards => SocialCreatorApi(_client);
+  @override
+  SocialRecipientRemote get socialRecipients => SocialRecipientApi(_client);
+  @override
+  SocialAvatarReader get socialAvatars => SocialAvatarApi(_client);
+  @override
+  SocialVisualRemote get visualMedia => SocialVisualApi(_client);
+  @override
+  SocialOwnerProfileRemote get socialOwnerProfile =>
+      SocialOwnerProfileApi(_client);
+  @override
+  SocialLibraryRemote get socialLibrary => SocialLibraryApi(_client);
 
   @override
   Future<SocialFeedPage> feed({String? cursor, int limit = 20}) async =>
@@ -260,7 +291,15 @@ final class SocialApi implements SocialRemote, SocialRelationshipRemote {
           operation: 'social.set_relationship',
           method: 'PUT',
           path: '/v1/social/profiles/${Uri.encodeComponent(id)}/relationship',
-          body: {'action': action},
+          body: {
+            'action':
+                const {
+                  'UNBLOCK',
+                  'UNMUTE',
+                }.contains(action.trim().toUpperCase())
+                ? 'NONE'
+                : action.trim().toUpperCase(),
+          },
         ),
         SocialProfile.fromJson,
       )).value;
@@ -399,12 +438,60 @@ final class SocialController extends ChangeNotifier {
   SocialController({required SocialRemote remote}) : _remote = remote;
 
   final SocialRemote _remote;
+  SocialAvatarReader? get socialAvatars => _remote is SocialAvatarReaderProvider
+      ? (_remote as SocialAvatarReaderProvider).socialAvatars
+      : null;
+  SocialVisualRemote? _creatorVisualScope;
+  SocialVisualRemote? get visualMedia {
+    if (_recipientDisposed || _remote is! SocialVisualProvider) return null;
+    return _creatorVisualScope ??= scopedSocialVisualRemote(
+      (_remote as SocialVisualProvider).visualMedia,
+      () => !_recipientDisposed,
+    );
+  }
+
+  SocialCreatorRemote? _creatorScope;
+  SocialCreatorRemote? get socialCreatorRewards {
+    if (_recipientDisposed || _remote is! SocialCreatorProvider) return null;
+    return _creatorScope ??= scopedSocialCreatorRewards(
+      (_remote as SocialCreatorProvider).socialCreatorRewards,
+      () => !_recipientDisposed,
+    );
+  }
+
+  SocialLibraryRemote? get socialLibrary => _remote is SocialLibraryProvider
+      ? (_remote as SocialLibraryProvider).socialLibrary
+      : null;
+  bool _recipientDisposed = false;
+  SocialRecipientRemote? _recipientScope;
+  SocialRecipientRemote? get socialRecipients {
+    if (_recipientDisposed || _remote is! SocialRecipientProvider) return null;
+    return _recipientScope ??= scopedSocialRecipients(
+      (_remote as SocialRecipientProvider).socialRecipients,
+      () => !_recipientDisposed,
+    );
+  }
+
+  @override
+  void dispose() {
+    _recipientDisposed = true;
+    _recipientScope = null;
+    _creatorScope = null;
+    _creatorVisualScope = null;
+    super.dispose();
+  }
+
   SocialState _state = const SocialState();
   SocialState get state => _state;
 
   SocialRelationshipRemote? get _relationships =>
       _remote is SocialRelationshipRemote
       ? _remote as SocialRelationshipRemote
+      : null;
+
+  SocialOwnerProfileRemote? get socialOwnerProfile =>
+      _remote is SocialOwnerProfileProvider
+      ? (_remote as SocialOwnerProfileProvider).socialOwnerProfile
       : null;
 
   Future<SocialProfile> profile(String id) async {
@@ -429,7 +516,13 @@ final class SocialController extends ChangeNotifier {
       throw StateError('Social relationship features are unavailable.');
     }
     final profile = await remote.setRelationship(id, action);
-    if (action == 'BLOCK' || action == 'MUTE') {
+    if (const {
+      'BLOCK',
+      'MUTE',
+      'UNBLOCK',
+      'UNMUTE',
+      'NONE',
+    }.contains(action.trim().toUpperCase())) {
       await loadFeed();
     }
     return profile;

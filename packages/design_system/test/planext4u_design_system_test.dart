@@ -4,33 +4,133 @@ import 'package:planext4u_core/planext4u_core.dart';
 import 'package:planext4u_design_system/planext4u_design_system.dart';
 
 void main() {
-  test('themes retain approved brand and semantic colours', () {
-    expect(Planext4uTheme.light.colorScheme.primary, Planext4uColors.teal);
-    expect(Planext4uTheme.light.colorScheme.onPrimary, Planext4uColors.navy);
-    expect(Planext4uTheme.light.colorScheme.error, Planext4uColors.danger);
+  test('role themes share typography and meet text contrast requirements', () {
+    const fontPrefix = 'packages/${Planext4uTextStyles.fontPackage}/';
+    const tamilFallback =
+        '$fontPrefix${Planext4uTypography.tamilFallbackFamily}';
+    for (final brightness in Brightness.values) {
+      final accents = <Color>{};
+      for (final role in AppRole.values) {
+        final scheme = Planext4uTheme.forRole(
+          role,
+          brightness: brightness,
+        ).colorScheme;
+        accents.add(scheme.primary);
+        for (final (foreground, background) in [
+          (scheme.onPrimary, scheme.primary),
+          (scheme.onSurfaceVariant, scheme.surface),
+          (scheme.onPrimaryContainer, scheme.primaryContainer),
+          (scheme.onSecondaryContainer, scheme.secondaryContainer),
+          (scheme.onInverseSurface, scheme.inverseSurface),
+          (scheme.inversePrimary, scheme.inverseSurface),
+          (scheme.onErrorContainer, scheme.errorContainer),
+        ]) {
+          final luminances = [
+            foreground.computeLuminance(),
+            background.computeLuminance(),
+          ]..sort();
+          expect(
+            (luminances.last + .05) / (luminances.first + .05),
+            greaterThanOrEqualTo(4.5),
+            reason:
+                '${role.name} ${brightness.name} $foreground on $background',
+          );
+        }
+      }
+      expect(accents, hasLength(AppRole.values.length));
+    }
     expect(Planext4uTheme.dark.brightness, Brightness.dark);
     expect(
       Planext4uTheme.light.textTheme.headlineMedium?.fontFamily,
-      Planext4uTypography.displayFamily,
+      '$fontPrefix${Planext4uTypography.displayFamily}',
     );
     expect(
       Planext4uTheme.light.textTheme.bodyMedium?.fontFamily,
-      Planext4uTypography.bodyFamily,
+      '$fontPrefix${Planext4uTypography.bodyFamily}',
     );
     expect(
       Planext4uTheme.light.textTheme.bodyMedium?.fontFamilyFallback,
-      contains(Planext4uTypography.tamilFallbackFamily),
+      contains(tamilFallback),
     );
+    for (final theme in [Planext4uTheme.light, Planext4uTheme.dark]) {
+      expect(
+        theme.textButtonTheme.style?.textStyle?.resolve({})?.fontFamilyFallback,
+        contains(tamilFallback),
+      );
+      expect(
+        theme.filledButtonTheme.style?.textStyle
+            ?.resolve({})
+            ?.fontFamilyFallback,
+        contains(tamilFallback),
+      );
+      expect(
+        theme.outlinedButtonTheme.style?.textStyle
+            ?.resolve({})
+            ?.fontFamilyFallback,
+        contains(tamilFallback),
+      );
+    }
     expect(
       Planext4uTextStyles.identifier.fontFamily,
-      Planext4uTypography.identifierFamily,
+      '$fontPrefix${Planext4uTypography.identifierFamily}',
     );
+  });
+
+  testWidgets('section picker keeps long labels operable on compact screens', (
+    tester,
+  ) async {
+    String? selection;
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: Planext4uTheme.dark,
+        home: Builder(
+          builder: (context) => MediaQuery(
+            data: MediaQuery.of(
+              context,
+            ).copyWith(textScaler: TextScaler.linear(2)),
+            child: Scaffold(
+              body: SizedBox(
+                width: 280,
+                child: Planext4uSectionPicker<String>(
+                  choices: const [
+                    (
+                      value: 'offers',
+                      label: 'Available offers',
+                      icon: Icons.sensors_outlined,
+                    ),
+                    (
+                      value: 'active',
+                      label: 'Active delivery jobs',
+                      icon: Icons.route_outlined,
+                    ),
+                    (
+                      value: 'history',
+                      label: 'Delivery history',
+                      icon: Icons.history_rounded,
+                    ),
+                  ],
+                  selected: 'offers',
+                  onChanged: (value) => selection = value,
+                ),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    expect(tester.takeException(), isNull);
+    expect(
+      tester.getTopLeft(find.text('Active delivery jobs')).dy,
+      greaterThan(tester.getTopLeft(find.text('Available offers')).dy),
+    );
+    await tester.tap(find.text('Active delivery jobs'));
+    expect(selection, 'active');
   });
 
   test('generated foundations preserve the approved scale', () {
     expect(Planext4uSpacing.x4, 16);
-    expect(Planext4uRadii.control, 12);
-    expect(Planext4uRadii.card, 16);
+    expect(Planext4uRadii.control, 16);
+    expect(Planext4uRadii.card, 20);
     expect(Planext4uMotion.fast, const Duration(milliseconds: 200));
     expect(Planext4uBreakpoints.tablet, 768);
   });
@@ -234,6 +334,50 @@ void main() {
   });
 
   for (final state in Planext4uViewState.values) {
+    testWidgets('$state keeps its action reachable in a short large-text panel', (
+      tester,
+    ) async {
+      var actions = 0;
+      await tester.pumpWidget(
+        _testApp(
+          SizedBox(
+            width: 320,
+            height: 200,
+            child: Planext4uStatePanel(
+              state: state,
+              title: 'இருப்பிடச் சரிபார்ப்பு',
+              message:
+                  'A long explanation remains readable when the available height is reduced by navigation or a keyboard.',
+              actionLabel: 'Continue manually',
+              onAction: () => actions++,
+            ),
+          ),
+          textScale: 2,
+        ),
+      );
+      await tester.pump();
+      expect(tester.takeException(), isNull);
+      if (state == Planext4uViewState.loading) {
+        expect(
+          tester
+              .widget<CircularProgressIndicator>(
+                find.byType(CircularProgressIndicator),
+              )
+              .semanticsLabel,
+          'இருப்பிடச் சரிபார்ப்பு',
+        );
+      }
+      await tester.scrollUntilVisible(
+        find.text('Continue manually').hitTestable(),
+        100,
+        scrollable: find.byType(Scrollable),
+      );
+      await tester.tap(find.text('Continue manually').hitTestable());
+      await tester.pump();
+      expect(actions, 1);
+      expect(tester.takeException(), isNull);
+    });
+
     testWidgets('$state has a stable accessible rendering at 130% text', (
       tester,
     ) async {

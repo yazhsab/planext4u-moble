@@ -1,5 +1,7 @@
 import 'dart:io';
 
+import 'prepare_admob_release.dart';
+
 const protectedReleaseKeys = [
   'ANDROID_KEYSTORE_B64',
   'ANDROID_KEYSTORE_PASSWORD',
@@ -65,6 +67,7 @@ List<String> validateReleaseInputs(Map<String, String> values) {
   ).hasMatch(values['IOS_DEVELOPMENT_TEAM'] ?? '')) {
     errors.add('IOS_DEVELOPMENT_TEAM must be a ten-character team identifier.');
   }
+  errors.addAll(validateCustomerAdMobReleaseInputs(values));
   return errors;
 }
 

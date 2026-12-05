@@ -41,6 +41,82 @@ void main() {
       'applicationId = "${app.identifier}"',
       '$appName Android base identifier',
     );
+    expectContains(
+      failures,
+      gradle,
+      appName == 'customer'
+          ? 'compileSdk = 37'
+          : 'compileSdk = flutter.compileSdkVersion',
+      '$appName Android SDK follows its tested native compatibility pin',
+    );
+    final settings = read('apps/$appName/android/settings.gradle.kts');
+    final wrapper = read(
+      'apps/$appName/android/gradle/wrapper/gradle-wrapper.properties',
+    );
+    expectContains(
+      failures,
+      settings,
+      appName == 'customer' ? 'version "9.1.1"' : 'version "8.11.1"',
+      '$appName AGP exact pin',
+    );
+    expectContains(
+      failures,
+      wrapper,
+      appName == 'customer' ? 'gradle-9.3.1-all.zip' : 'gradle-8.14-all.zip',
+      '$appName Gradle exact pin',
+    );
+    if (appName == 'customer') {
+      final properties = read('apps/customer/android/gradle.properties');
+      for (final token in [
+        'android.builtInKotlin=false',
+        'android.newDsl=false',
+        'org.gradle.workers.max=2',
+        'org.gradle.daemon=false',
+      ]) {
+        expectContains(
+          failures,
+          properties,
+          token,
+          'customer bounded documented AGP9 compatibility',
+        );
+      }
+      for (final token in [
+        'targetSdk = flutter.targetSdkVersion',
+        'minSdk = flutter.minSdkVersion',
+        'resValues = true',
+        'androidx.test.espresso:espresso-core:3.7.0',
+        'androidx.test.espresso:espresso-idling-resource:3.7.0',
+        'productionAdMobApproved',
+        'P4U_ADMOB_ANDROID_APP_ID',
+        'P4U_ADMOB_ANDROID_APPROVED_APP_ID',
+      ]) {
+        expectContains(
+          failures,
+          gradle,
+          token,
+          'customer Ads compatibility and production admission',
+        );
+      }
+      expectContains(
+        failures,
+        wrapper,
+        'distributionSha256Sum=17f277867f6914d61b1aa02efab1ba7bb439ad652ca485cd8ca6842fccec6e43',
+        'customer official Gradle integrity',
+      );
+      final rootBuild = read('apps/customer/android/build.gradle.kts');
+      expectContains(
+        failures,
+        rootBuild,
+        'name == "package_info_plus"',
+        'customer narrowly scoped Kotlin compatibility',
+      );
+      expectContains(
+        failures,
+        rootBuild,
+        'check(shimVersion == "10.2.1")',
+        'customer compatibility hook reviewed version',
+      );
+    }
     expectAbsent(
       failures,
       gradle,
@@ -49,6 +125,8 @@ void main() {
     );
     for (final token in [
       'protectedAndroidSigningPresent',
+      '(?i)^(assemble|bundle|package|sign|install|publish)productionrelease.*',
+      'it.project == project && productionDistributionTask.matches(it.name)',
       'ANDROID_KEYSTORE_PATH',
       'ANDROID_KEYSTORE_PASSWORD',
       'ANDROID_KEY_ALIAS',
@@ -74,6 +152,7 @@ void main() {
       'android.permission.ACCESS_COARSE_LOCATION',
       'android.permission.ACCESS_FINE_LOCATION',
       'android.permission.POST_NOTIFICATIONS',
+      'android.permission.INTERNET',
       'android:allowBackup="false"',
       'android:fullBackupContent="false"',
       r'android:usesCleartextTraffic="${usesCleartextTraffic}"',
@@ -84,6 +163,22 @@ void main() {
         token,
         '$appName Android deep-link manifest',
       );
+    }
+    if (appName == 'customer') {
+      for (final permission in [
+        'android.permission.ACCESS_NETWORK_STATE',
+        'android.permission.CHANGE_NETWORK_STATE',
+        'android.permission.MODIFY_AUDIO_SETTINGS',
+        'android.permission.RECORD_AUDIO',
+        'android.permission.CAMERA',
+      ]) {
+        expectContains(
+          failures,
+          manifest,
+          permission,
+          'customer native call release permissions',
+        );
+      }
     }
     if (appName == 'rider') {
       for (final permission in [

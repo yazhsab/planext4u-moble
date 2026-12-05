@@ -7,7 +7,36 @@ import 'package:planext4u_api_client/planext4u_api_client.dart';
 import 'package:planext4u_experience/planext4u_experience.dart';
 
 void main() {
+  testWidgets('social placement preserves the first actual feed post', (
+    tester,
+  ) async {
+    final controller = SocialController(remote: _SocialFakeRemote());
+    addTearDown(controller.dispose);
+    await tester.pumpWidget(
+      MaterialApp(
+        home: CustomerSocialScreen(
+          controller: controller,
+          advertisementBuilder: (_, placement) =>
+              Text('Optional ${placement.wireValue}'),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('Optional SOCIAL_FEED_BANNER'), findsOneWidget);
+    expect(find.text('Weekend community market'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
   group('Phase 5 Socio trust entry slice', () {
+    test('refreshes authoritative feed after unblocking or unmuting', () async {
+      final remote = _SocialFakeRemote();
+      final controller = SocialController(remote: remote);
+      await controller.loadFeed();
+      expect(remote.feedReads, 1);
+      await controller.setProfileRelationship('customer-public-001', 'UNBLOCK');
+      await controller.setProfileRelationship('customer-public-001', 'UNMUTE');
+      expect(remote.feedReads, 3);
+      controller.dispose();
+    });
     test('decodes the pinned backend feed fixture', () {
       final value = jsonDecode(
         File(
@@ -85,7 +114,10 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.text('Pending moderation review'), findsOneWidget);
 
-      await tester.tap(find.byKey(const ValueKey('comments-social-post-001')));
+      final comments = find.byKey(const ValueKey('comments-social-post-001'));
+      await tester.ensureVisible(comments);
+      await tester.pumpAndSettle();
+      await tester.tap(comments.hitTestable());
       await tester.pumpAndSettle();
       await tester.enterText(
         find.byKey(const ValueKey('social-comment-body')),
@@ -97,7 +129,10 @@ void main() {
 
       await tester.pageBack();
       await tester.pumpAndSettle();
-      await tester.tap(find.byTooltip('Post options').first);
+      final postOptions = find.byTooltip('Post options').first;
+      await tester.ensureVisible(postOptions);
+      await tester.pumpAndSettle();
+      await tester.tap(postOptions.hitTestable());
       await tester.pumpAndSettle();
       await tester.tap(find.text('Report post'));
       await tester.pumpAndSettle();
@@ -127,6 +162,68 @@ void main() {
       expect(tester, meetsGuideline(textContrastGuideline));
       semantics.dispose();
       expect(tester.takeException(), isNull);
+    });
+
+    testWidgets(
+      'primary Socio exposes optional community navigation above feed',
+      (tester) async {
+        tester.view.physicalSize = const Size(390, 844);
+        tester.view.devicePixelRatio = 1;
+        tester.platformDispatcher.textScaleFactorTestValue = 2;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+        addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+        final controller = SocialController(remote: _SocialFakeRemote());
+        addTearDown(controller.dispose);
+        var opened = 0;
+        await tester.pumpWidget(
+          MaterialApp(
+            home: Builder(
+              builder: (context) => CustomerSocialScreen(
+                controller: controller,
+                onOpenCommunity: () {
+                  opened++;
+                  Navigator.of(context).push(
+                    MaterialPageRoute<void>(
+                      builder: (_) => Scaffold(
+                        appBar: AppBar(title: const Text('Community')),
+                        body: const Text('Community destination'),
+                      ),
+                    ),
+                  );
+                },
+              ),
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        final entry = find.byKey(const ValueKey('social-community-entry'));
+        expect(entry, findsOneWidget);
+        expect(find.text('Stories, reels and messages'), findsOneWidget);
+        expect(tester.getSize(entry).width, greaterThan(300));
+        await tester.tap(entry);
+        await tester.pumpAndSettle();
+        expect(opened, 1);
+        expect(find.text('Community destination'), findsOneWidget);
+        await tester.pageBack();
+        await tester.pumpAndSettle();
+        expect(entry, findsOneWidget);
+        expect(tester.takeException(), isNull);
+      },
+    );
+
+    testWidgets('Socio omits unavailable community navigation', (tester) async {
+      final controller = SocialController(remote: _SocialFakeRemote());
+      addTearDown(controller.dispose);
+      await tester.pumpWidget(
+        MaterialApp(home: CustomerSocialScreen(controller: controller)),
+      );
+      await tester.pumpAndSettle();
+      expect(
+        find.byKey(const ValueKey('social-community-entry')),
+        findsNothing,
+      );
+      expect(find.text('Weekend community market'), findsOneWidget);
     });
 
     test('parses safe Socio deep links', () {
@@ -166,6 +263,7 @@ final class _SocialFakeRemote
   final bool conflictOnce;
   bool _conflicted = false;
   String? reportReason;
+  int feedReads = 0;
   late SocialPost current = _post();
 
   @override
@@ -199,12 +297,14 @@ final class _SocialFakeRemote
       );
 
   @override
-  Future<SocialFeedPage> feed({String? cursor, int limit = 20}) async =>
-      SocialFeedPage(
-        items: [current],
-        nextCursor: '',
-        rankingVersion: 'socio-feed-v1',
-      );
+  Future<SocialFeedPage> feed({String? cursor, int limit = 20}) async {
+    feedReads++;
+    return SocialFeedPage(
+      items: [current],
+      nextCursor: '',
+      rankingVersion: 'socio-feed-v1',
+    );
+  }
 
   @override
   Future<SocialPost> post(String id) async {

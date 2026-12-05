@@ -70,6 +70,7 @@ final class AppConfig {
     required this.apiBaseUrl,
     required this.webBaseUrl,
     required this.deepLinkHost,
+    this.country = 'IN',
   });
 
   static const publicDefineKeys = <String>{
@@ -77,6 +78,7 @@ final class AppConfig {
     'API_BASE_URL',
     'WEB_BASE_URL',
     'DEEP_LINK_HOST',
+    'APP_COUNTRY',
   };
 
   /// Parses the public compile-time values used by an application build.
@@ -88,6 +90,7 @@ final class AppConfig {
     rawApiBaseUrl: const String.fromEnvironment('API_BASE_URL'),
     rawWebBaseUrl: const String.fromEnvironment('WEB_BASE_URL'),
     rawDeepLinkHost: const String.fromEnvironment('DEEP_LINK_HOST'),
+    rawCountry: const String.fromEnvironment('APP_COUNTRY', defaultValue: 'IN'),
   );
 
   /// Parses an explicit public configuration map and rejects unknown keys.
@@ -105,6 +108,7 @@ final class AppConfig {
       rawApiBaseUrl: defines['API_BASE_URL'] ?? '',
       rawWebBaseUrl: defines['WEB_BASE_URL'] ?? '',
       rawDeepLinkHost: defines['DEEP_LINK_HOST'] ?? '',
+      rawCountry: defines['APP_COUNTRY'] ?? 'IN',
     );
   }
 
@@ -114,6 +118,7 @@ final class AppConfig {
     required String rawApiBaseUrl,
     String rawWebBaseUrl = '',
     String rawDeepLinkHost = '',
+    String rawCountry = 'IN',
   }) {
     final environment = switch (rawEnvironment.trim().toLowerCase()) {
       'development' || 'dev' => AppEnvironment.development,
@@ -122,6 +127,10 @@ final class AppConfig {
       final value => throw FormatException('Unsupported APP_ENV: $value'),
     };
     final defaults = _EnvironmentDefaults.forEnvironment(environment);
+    final country = rawCountry.trim().toUpperCase();
+    if (country != 'IN') {
+      throw const FormatException('APP_COUNTRY must be IN for this product.');
+    }
     final apiBaseUrl = _validatedPublicUrl(
       key: 'API_BASE_URL',
       rawValue: rawApiBaseUrl,
@@ -145,6 +154,7 @@ final class AppConfig {
       apiBaseUrl: apiBaseUrl,
       webBaseUrl: webBaseUrl,
       deepLinkHost: deepLinkHost,
+      country: country,
     );
   }
 
@@ -152,6 +162,7 @@ final class AppConfig {
   final Uri apiBaseUrl;
   final Uri webBaseUrl;
   final String deepLinkHost;
+  final String country;
 
   String get environmentLabel => environment.name;
 

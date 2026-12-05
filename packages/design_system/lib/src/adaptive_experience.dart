@@ -90,6 +90,7 @@ class Planext4uNetworkImage extends StatefulWidget {
     this.variants = const [],
     this.expiresAt,
     this.onFirstFrame,
+    this.placeholder,
     super.key,
   });
 
@@ -99,6 +100,7 @@ class Planext4uNetworkImage extends StatefulWidget {
   final List<Planext4uNetworkImageVariant> variants;
   final DateTime? expiresAt;
   final VoidCallback? onFirstFrame;
+  final Widget? placeholder;
 
   @override
   State<Planext4uNetworkImage> createState() => _Planext4uNetworkImageState();
@@ -113,21 +115,23 @@ class _Planext4uNetworkImageState extends State<Planext4uNetworkImage> {
   Widget build(BuildContext context) {
     if (!planext4uSafeNetworkImageUrl(widget.url) ||
         (widget.expiresAt?.isAfter(DateTime.now().toUtc()) == false)) {
-      return const Planext4uStatePanel(
-        state: Planext4uViewState.empty,
-        title: 'Image unavailable',
-        message: 'This image is no longer available.',
-      );
+      return widget.placeholder ??
+          const Planext4uStatePanel(
+            state: Planext4uViewState.empty,
+            title: 'Image unavailable',
+            message: 'This image is no longer available.',
+          );
     }
     final dataSaver = Planext4uExperiencePolicy.dataSaverOf(context);
     if (dataSaver && !_requested) {
-      return Planext4uStatePanel(
-        state: Planext4uViewState.empty,
-        title: 'Image paused',
-        message: 'Data saver is on. Load this image when you need it.',
-        actionLabel: 'Load image',
-        onAction: () => setState(() => _requested = true),
-      );
+      return widget.placeholder ??
+          Planext4uStatePanel(
+            state: Planext4uViewState.empty,
+            title: 'Image paused',
+            message: 'Data saver is on. Load this image when you need it.',
+            actionLabel: 'Load image',
+            onAction: () => setState(() => _requested = true),
+          );
     }
     return Semantics(
       image: true,
@@ -180,21 +184,24 @@ class _Planext4uNetworkImageState extends State<Planext4uNetworkImage> {
               },
               loadingBuilder: (context, child, progress) => progress == null
                   ? child
-                  : const Center(
-                      child: CircularProgressIndicator(
-                        semanticsLabel: 'Loading image',
-                      ),
-                    ),
-              errorBuilder: (context, error, stack) => Planext4uStatePanel(
-                state: Planext4uViewState.error,
-                title: 'Image unavailable',
-                message: 'Check your connection and try again.',
-                actionLabel: 'Retry image',
-                onAction: () => setState(() {
-                  _attempt += 1;
-                  _reportedFirstFrame = false;
-                }),
-              ),
+                  : widget.placeholder ??
+                        const Center(
+                          child: CircularProgressIndicator(
+                            semanticsLabel: 'Loading image',
+                          ),
+                        ),
+              errorBuilder: (context, error, stack) =>
+                  widget.placeholder ??
+                  Planext4uStatePanel(
+                    state: Planext4uViewState.error,
+                    title: 'Image unavailable',
+                    message: 'Check your connection and try again.',
+                    actionLabel: 'Retry image',
+                    onAction: () => setState(() {
+                      _attempt += 1;
+                      _reportedFirstFrame = false;
+                    }),
+                  ),
             );
           },
         ),

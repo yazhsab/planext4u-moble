@@ -23,7 +23,7 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(find.text('மேலோட்டம்'), findsWidgets);
-    expect(find.text('விற்பனையாளர் • மேலோட்டம்'), findsOneWidget);
+    expect(find.text('Planext4u விற்பனையாளர்'), findsOneWidget);
   });
 
   testWidgets('renders only permitted and flagged vendor destinations', (
@@ -72,11 +72,17 @@ void main() {
     await tester.pumpAndSettle();
 
     expect(tester.takeException(), isNull);
-    await tester.tap(find.byIcon(Icons.menu));
+    await tester.tap(find.byIcon(Icons.more_horiz));
     await tester.pumpAndSettle();
-    expect(find.text('Bookings'), findsOneWidget);
+    expect(
+      find.descendant(of: find.byType(Drawer), matching: find.text('Bookings')),
+      findsOneWidget,
+    );
     expect(find.text('Promotions'), findsOneWidget);
-    expect(find.text('Earnings'), findsOneWidget);
+    expect(
+      find.descendant(of: find.byType(Drawer), matching: find.text('Earnings')),
+      findsOneWidget,
+    );
     expect(tester.takeException(), isNull);
   });
 }

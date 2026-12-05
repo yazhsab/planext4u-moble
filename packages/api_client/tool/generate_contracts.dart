@@ -28,6 +28,7 @@ const _fulfillmentContractPath = 'api/openapi/fulfillment.openapi.json';
 const _vendorProgramFixturePath = 'api/fixtures/vendor_program.json';
 const _foodOrderFixturePath = 'api/fixtures/food_order.json';
 const _riderAssignmentFixturePath = 'api/fixtures/rider_assignment.json';
+const _advertisingContractPath = 'api/openapi/advertising.openapi.json';
 const _socialContractPath = 'api/openapi/social.openapi.json';
 const _socialFeedFixturePath = 'api/fixtures/social_feed.json';
 const _localVerticalsContractPath = 'api/openapi/local_verticals.openapi.json';
@@ -72,6 +73,7 @@ void main(List<String> arguments) {
     arguments,
     '--rider-assignment-from=',
   );
+  final advertisingFrom = _argumentValue(arguments, '--advertising-from=');
   final socialFrom = _argumentValue(arguments, '--social-from=');
   final socialFeedFrom = _argumentValue(arguments, '--social-feed-from=');
   final localVerticalsFrom = _argumentValue(
@@ -117,6 +119,7 @@ void main(List<String> arguments) {
     vendorProgramFrom,
     foodOrderFrom,
     riderAssignmentFrom,
+    advertisingFrom,
     socialFrom,
     socialFeedFrom,
     localVerticalsFrom,
@@ -202,6 +205,9 @@ void main(List<String> arguments) {
   final riderAssignmentFile = File(
     '${packageRoot.path}/contracts/rider_assignment.fixture.json',
   );
+  final advertisingFile = File(
+    '${packageRoot.path}/contracts/advertising.openapi.json',
+  );
   final socialFile = File('${packageRoot.path}/contracts/social.openapi.json');
   final socialFeedFile = File(
     '${packageRoot.path}/contracts/social_feed.fixture.json',
@@ -267,6 +273,7 @@ void main(List<String> arguments) {
     riderAssignmentFile.writeAsBytesSync(
       File(riderAssignmentFrom!).readAsBytesSync(),
     );
+    advertisingFile.writeAsBytesSync(File(advertisingFrom!).readAsBytesSync());
     socialFile.writeAsBytesSync(File(socialFrom!).readAsBytesSync());
     socialFeedFile.writeAsBytesSync(File(socialFeedFrom!).readAsBytesSync());
     localVerticalsFile.writeAsBytesSync(
@@ -308,6 +315,7 @@ void main(List<String> arguments) {
       !vendorProgramFile.existsSync() ||
       !foodOrderFile.existsSync() ||
       !riderAssignmentFile.existsSync() ||
+      !advertisingFile.existsSync() ||
       !socialFile.existsSync() ||
       !socialFeedFile.existsSync() ||
       !localVerticalsFile.existsSync() ||
@@ -345,6 +353,7 @@ void main(List<String> arguments) {
   final vendorProgramBytes = vendorProgramFile.readAsBytesSync();
   final foodOrderBytes = foodOrderFile.readAsBytesSync();
   final riderAssignmentBytes = riderAssignmentFile.readAsBytesSync();
+  final advertisingBytes = advertisingFile.readAsBytesSync();
   final socialBytes = socialFile.readAsBytesSync();
   final socialFeedBytes = socialFeedFile.readAsBytesSync();
   final localVerticalsBytes = localVerticalsFile.readAsBytesSync();
@@ -428,6 +437,11 @@ void main(List<String> arguments) {
     governanceFixtureBytes,
     'governance dashboard fixture',
   );
+  final advertising = _decodeObject(
+    advertisingBytes,
+    'advertising OpenAPI contract',
+  );
+  _validateAdvertisingContract(advertising);
   _validateContract(contract);
   _validateFixture(fixture);
   _validateMarketplaceContracts(catalog, commerce, commerceFixture);
@@ -487,6 +501,7 @@ void main(List<String> arguments) {
   final vendorProgramHash = sha256.convert(vendorProgramBytes).toString();
   final foodOrderHash = sha256.convert(foodOrderBytes).toString();
   final riderAssignmentHash = sha256.convert(riderAssignmentBytes).toString();
+  final advertisingHash = sha256.convert(advertisingBytes).toString();
   final socialHash = sha256.convert(socialBytes).toString();
   final socialFeedHash = sha256.convert(socialFeedBytes).toString();
   final localVerticalsHash = sha256.convert(localVerticalsBytes).toString();
@@ -509,14 +524,65 @@ void main(List<String> arguments) {
     'fixture_sha256': fixtureHash,
     'catalog_contract_path': _catalogContractPath,
     'catalog_contract_sha256': catalogHash,
+    'catalog_contract_source': {
+      'kind': 'working_tree',
+      'revision': 'paired backend working tree catalog geographic discovery',
+      'sha256': catalogHash,
+    },
     'media_contract_path': _mediaContractPath,
     'media_contract_sha256': mediaHash,
+    'social_contract_source': {
+      'kind': 'working_tree',
+      'revision':
+          'paired backend working tree Phase 2 private communications integration',
+      'sha256': socialHash,
+    },
+    'booking_contract_source': {
+      'kind': 'working_tree',
+      'revision': 'paired backend working tree verified service location',
+      'sha256': bookingHash,
+    },
+    'food_contract_source': {
+      'kind': 'working_tree',
+      'revision':
+          'paired backend working tree Phase 2 food payment and compensation integration',
+      'sha256': foodHash,
+    },
+    'supply_contract_source': {
+      'kind': 'working_tree',
+      'revision':
+          'paired backend working tree vendor promotion review and carrier handoff',
+      'sha256': supplyHash,
+    },
+    'fulfillment_contract_source': {
+      'kind': 'working_tree',
+      'revision': 'paired backend working tree Rider task recovery',
+      'sha256': fulfillmentHash,
+    },
+    'media_contract_source': {
+      'base_commit': '070fc5d24392f1f4b9485ea51de2fc8481d84f11',
+      'revision':
+          'paired backend working tree Phase 2 private media integration',
+      'sha256': mediaHash,
+    },
     'commerce_contract_path': _commerceContractPath,
     'commerce_contract_sha256': commerceHash,
     'commerce_fixture_path': _commerceFixturePath,
     'commerce_fixture_sha256': commerceFixtureHash,
     'transaction_contract_path': _transactionContractPath,
     'transaction_contract_sha256': transactionHash,
+    'transaction_contract_source': {
+      'kind': 'working_tree',
+      'revision':
+          'paired backend working tree shipment, checkout recovery and refund authority integration',
+      'sha256': transactionHash,
+    },
+    'local_verticals_contract_source': {
+      'kind': 'working_tree',
+      'revision':
+          'paired backend working tree hosted owner verification and paid marketplace integration',
+      'sha256': localVerticalsHash,
+    },
     'notification_contract_path': _notificationContractPath,
     'notification_contract_sha256': notificationHash,
     'support_contract_path': _supportContractPath,
@@ -549,6 +615,13 @@ void main(List<String> arguments) {
     'food_order_fixture_sha256': foodOrderHash,
     'rider_assignment_fixture_path': _riderAssignmentFixturePath,
     'rider_assignment_fixture_sha256': riderAssignmentHash,
+    'advertising_contract_path': _advertisingContractPath,
+    'advertising_contract_sha256': advertisingHash,
+    'advertising_contract_source': {
+      'kind': 'working_tree',
+      'revision': 'paired governed customer advertising integration',
+      'sha256': advertisingHash,
+    },
     'social_contract_path': _socialContractPath,
     'social_contract_sha256': socialHash,
     'social_feed_fixture_path': _socialFeedFixturePath,
@@ -891,6 +964,27 @@ void _validatePhase4Contracts(
       riderEarnings is! Map<String, Object?> ||
       riderEarnings['calculation_version'] is! String) {
     throw const FormatException('Phase 4 fixtures are incomplete.');
+  }
+}
+
+void _validateAdvertisingContract(Map<String, Object?> contract) {
+  final paths = contract['paths'] as Map<String, Object?>?;
+  final components = contract['components'] as Map<String, Object?>?;
+  final schemas = components?['schemas'] as Map<String, Object?>?;
+  if (contract['openapi'] != '3.1.0' ||
+      paths == null ||
+      schemas == null ||
+      !paths.keys.toSet().containsAll({
+        '/v1/advertising/placements/{placement}',
+        '/v1/advertising/diagnostics',
+      }) ||
+      !schemas.keys.toSet().containsAll({
+        'AdvertisingPlacement',
+        'AdvertisingDiagnosticInput',
+        'AdvertisingDiagnosticReceipt',
+        'AdvertisingProblem',
+      })) {
+    throw const FormatException('Advertising contract is incomplete.');
   }
 }
 

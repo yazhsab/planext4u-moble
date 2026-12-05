@@ -66,6 +66,25 @@ void main() {
   });
 
   group('session lifecycle', () {
+    test('restored credentials cannot cross the configured country', () async {
+      final store = MemorySecureSessionStore();
+      await store.write(authentication(now));
+      final controller = IdentitySessionController(
+        remote: FakeRemote(authentication(now)),
+        store: store,
+        applicationRole: AppRole.customer,
+        deviceId: 'device-install-ng-001',
+        country: 'NG',
+        connectivity: const FixedConnectivity(false),
+        clock: () => now,
+      );
+      await controller.initialize();
+      expect(controller.state.status, IdentitySessionStatus.roleDenied);
+      expect(controller.hasAuthorizedSession, isFalse);
+      expect(await controller.accessToken(), isNull);
+      expect(await controller.refresh(), isFalse);
+      await controller.dispose();
+    });
     test('restores a valid session while offline', () async {
       final store = MemorySecureSessionStore();
       await store.write(authentication(now));
@@ -82,6 +101,7 @@ void main() {
         controller.state.status,
         IdentitySessionStatus.offlineAuthenticated,
       );
+      expect(controller.hasAuthorizedSession, isTrue);
       expect(await controller.accessToken(), 'access-token-1');
     });
 

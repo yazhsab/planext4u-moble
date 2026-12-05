@@ -28,7 +28,7 @@ melos:
   scripts:
     format:
       description: Format all Dart sources and fail when changes are needed.
-      run: dart format --output=none --set-exit-if-changed .
+      run: dart run tool/check_format.dart
     analyze:
       description: Analyze every Flutter application and shared package.
       run: dart run melos exec --concurrency=1 --fail-fast -- flutter analyze
@@ -38,6 +38,7 @@ melos:
     verify:
       description: Run the complete local workspace quality gate.
       steps:
+        - dart tool/validate_toolchain.dart
         - dart run packages/api_client/tool/generate_contracts.dart --check
         - dart run packages/design_system/tool/generate_tokens.dart --check
         - dart run melos run format

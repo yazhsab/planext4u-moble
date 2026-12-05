@@ -166,16 +166,20 @@ final class EncryptedAppearancePreferencesStore
 
 enum AppearancePreferencesStatus { idle, loading, ready, saving, failure }
 
+enum AppearanceNotice { saved, restoreFailed, saveFailed }
+
 final class AppearancePreferencesState {
   AppearancePreferencesState({
     AppearancePreferences? preferences,
     this.status = AppearancePreferencesStatus.idle,
     this.message,
+    this.notice,
   }) : preferences = preferences ?? AppearancePreferences.defaults();
 
   final AppearancePreferences preferences;
   final AppearancePreferencesStatus status;
   final String? message;
+  final AppearanceNotice? notice;
 
   bool get busy =>
       status == AppearancePreferencesStatus.loading ||
@@ -193,11 +197,13 @@ final class AppearancePreferencesController extends ChangeNotifier {
 
   final AppearancePreferencesStore _store;
   AppearancePreferencesState _state = AppearancePreferencesState();
+  bool _disposed = false;
+  bool get isDisposed => _disposed;
 
   AppearancePreferencesState get state => _state;
 
   Future<void> load() async {
-    if (_state.busy) return;
+    if (_disposed || _state.busy) return;
     _set(
       AppearancePreferencesState(
         preferences: _state.preferences,
@@ -219,6 +225,7 @@ final class AppearancePreferencesController extends ChangeNotifier {
           status: AppearancePreferencesStatus.failure,
           message:
               'Saved appearance settings could not be restored. Device defaults are active.',
+          notice: AppearanceNotice.restoreFailed,
         ),
       );
     }
@@ -250,7 +257,11 @@ final class AppearancePreferencesController extends ChangeNotifier {
   }
 
   Future<void> _save(AppearancePreferences value) async {
-    if (_state.busy || _samePreferences(value, _state.preferences)) return;
+    if (_disposed ||
+        _state.busy ||
+        _samePreferences(value, _state.preferences)) {
+      return;
+    }
     final previous = _state.preferences;
     _set(
       AppearancePreferencesState(
@@ -265,6 +276,7 @@ final class AppearancePreferencesController extends ChangeNotifier {
           preferences: value,
           status: AppearancePreferencesStatus.ready,
           message: 'Appearance settings saved on this device.',
+          notice: AppearanceNotice.saved,
         ),
       );
     } catch (_) {
@@ -274,14 +286,23 @@ final class AppearancePreferencesController extends ChangeNotifier {
           status: AppearancePreferencesStatus.failure,
           message:
               'Appearance settings were not changed. Check device storage and try again.',
+          notice: AppearanceNotice.saveFailed,
         ),
       );
     }
   }
 
   void _set(AppearancePreferencesState value) {
+    if (_disposed) return;
     _state = value;
     notifyListeners();
+  }
+
+  @override
+  void dispose() {
+    if (_disposed) return;
+    _disposed = true;
+    super.dispose();
   }
 }
 

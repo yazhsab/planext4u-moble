@@ -6,7 +6,59 @@ import 'package:planext4u_api_client/planext4u_api_client.dart';
 import 'package:planext4u_core/planext4u_core.dart';
 import 'package:planext4u_experience/planext4u_experience.dart';
 
+import 'account_exports_test.dart' show SummaryRemote;
+
 void main() {
+  for (final role in [AppRole.vendor, AppRole.rider]) {
+    testWidgets('${role.name} profile exposes privacy before onboarding', (
+      tester,
+    ) async {
+      final vendor = VendorOperationsController(_VendorRemote());
+      final rider = RiderOperationsController(_RiderRemote()..firstTime = true);
+      final privacy = AccountPrivacyController(SummaryRemote());
+      addTearDown(vendor.dispose);
+      addTearDown(rider.dispose);
+      addTearDown(privacy.dispose);
+      const profile = RoleDestination(
+        id: 'profile',
+        label: 'Profile',
+        icon: Icons.person_outline,
+        capability: RoleCapability.profile,
+      );
+      await tester.pumpWidget(
+        MaterialApp(
+          locale: const Locale('ta'),
+          supportedLocales: Planext4uLocalizations.supportedLocales,
+          localizationsDelegates: Planext4uLocalizations.localizationsDelegates,
+          home: Scaffold(
+            body: role == AppRole.vendor
+                ? VendorOperationsView(
+                    controller: vendor,
+                    destination: profile,
+                    accountPrivacyController: privacy,
+                  )
+                : RiderOperationsView(
+                    controller: rider,
+                    destination: profile,
+                    accountPrivacyController: privacy,
+                  ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      final entry = find.byKey(ValueKey('${role.name}-account-privacy'));
+      expect(entry, findsOneWidget);
+      expect(
+        find.descendant(of: entry, matching: find.text('கணக்குத் தனியுரிமை')),
+        findsOneWidget,
+      );
+      await tester.tap(entry);
+      await tester.pumpAndSettle();
+      expect(find.byType(AccountPrivacyScreen), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    });
+  }
+
   test('rider navigation uses only server-supplied valid coordinates', () {
     final task = RiderTask.fromJson({
       'id': 'delivery-navigation-001',
@@ -52,7 +104,7 @@ void main() {
     'food flow accepts only server totals and exposes refund state',
     () async {
       final remote = _FoodRemote();
-      final controller = FoodController(remote: remote);
+      final controller = FoodController(remote: remote, postalCode: '600001');
       await controller.loadRestaurants();
       await controller.openRestaurant(remote.restaurant);
       final cart = await controller.quote(remote.restaurant, const [
@@ -69,6 +121,35 @@ void main() {
       remote.refund = true;
       await controller.refreshActiveOrder();
       expect(controller.state.activeOrder?.isRefunded, isTrue);
+    },
+  );
+
+  test(
+    'food requires location and refuses a cart after location changes',
+    () async {
+      final remote = _FoodRemote();
+      String? postalCode;
+      final controller = FoodController(
+        remote: remote,
+        postalCodeProvider: () => postalCode,
+      );
+      await controller.loadRestaurants();
+      expect(controller.state.status, FoodExperienceStatus.failure);
+      expect(controller.state.message, contains('Select a serviceable'));
+      postalCode = '560001';
+      await controller.loadRestaurants();
+      expect(remote.lastPostalCode, '560001');
+      await controller.quote(remote.restaurant, const [
+        FoodCartLineRequest(menuItemId: 'menu-meals', quantity: 1),
+      ]);
+      expect(remote.lastQuotePostalCode, '560001');
+      postalCode = '600001';
+      expect(await controller.place(), isNull);
+      expect(remote.placedOrders, 0);
+      await controller.loadRestaurants();
+      expect(controller.state.cart, isNull);
+      expect(remote.lastPostalCode, '600001');
+      controller.dispose();
     },
   );
 
@@ -450,73 +531,6 @@ void main() {
     );
   });
 
-  test('rider queues failed lifecycle command and replays in order', () async {
-    final remote = _RiderRemote();
-    final store = MemoryRiderCommandStore();
-    final controller = RiderOperationsController(remote, commandStore: store);
-    await controller.load();
-    await controller.refreshTasks();
-    final offer = controller.state.offers.single;
-    await controller.accept(offer);
-    expect(controller.state.status, OperationsStatus.offline);
-    expect(controller.state.pendingCommands, 1);
-    expect((await store.pending()).single.kind, 'ACCEPT');
-    await controller.recoverOffline();
-    expect(controller.state.pendingCommands, 0);
-    expect(remote.recoveredSequences, [1]);
-  });
-
-  test('rider command sequence resumes after an application restart', () async {
-    final store = MemoryRiderCommandStore();
-    await store.enqueue(
-      const RiderOfflineCommand(
-        deviceSequence: 41,
-        commandId: 'mobile-persisted-00000041',
-        kind: 'ACCEPT',
-        taskId: 'task-001',
-        revision: 1,
-      ),
-    );
-    final remote = _RiderRemote();
-    final controller = RiderOperationsController(remote, commandStore: store);
-    await controller.load();
-    await controller.refreshTasks();
-    await controller.accept(controller.state.offers.single);
-    final pending = await store.pending();
-    expect(pending.map((value) => value.deviceSequence), [41, 42]);
-  });
-
-  test('rider offline queue rejects invalid and unbounded commands', () async {
-    final store = MemoryRiderCommandStore();
-    await expectLater(
-      store.enqueue(
-        const RiderOfflineCommand(
-          deviceSequence: 0,
-          commandId: 'short',
-          kind: 'UNKNOWN',
-          taskId: '',
-          revision: -1,
-        ),
-      ),
-      throwsFormatException,
-    );
-    final commands = [
-      for (
-        var index = 1;
-        index <= RiderCommandQueuePolicy.maxCommands + 1;
-        index++
-      )
-        RiderOfflineCommand(
-          deviceSequence: index,
-          commandId: 'mobile-bounded-${index.toString().padLeft(8, '0')}',
-          kind: 'ACCEPT',
-          taskId: 'task-001',
-          revision: 1,
-        ),
-    ];
-    await expectLater(store.replace(commands), throwsStateError);
-  });
-
   test('rider duty owns a bounded location tracking lifecycle', () async {
     final remote = _RiderRemote();
     final tracker = _RiderTracker();
@@ -536,10 +550,61 @@ void main() {
       ),
     );
     expect(remote.locations, hasLength(1));
-    expect(remote.locations.single.sequence, 1);
+    expect(remote.locationDutyIds.single, controller.state.duty?.id);
+    expect(
+      remote.locations.single.sequence,
+      DateTime.utc(2026, 8, 28, 12).microsecondsSinceEpoch,
+    );
     await controller.endDuty();
     expect(tracker.started, isFalse);
     controller.dispose();
+  });
+
+  test('rider GPS sequences survive a controller restart', () async {
+    final remote = _RiderRemote();
+    final firstTracker = _RiderTracker();
+    final first = RiderOperationsController(
+      remote,
+      locationTracker: firstTracker,
+    );
+    await first.load();
+    await first.startDuty();
+    final captured = DateTime.utc(2026, 8, 28, 12);
+    await firstTracker.emit(
+      RiderTrackedPosition(
+        latitude: 13.0827,
+        longitude: 80.2707,
+        accuracyMeters: 12,
+        capturedAt: captured,
+      ),
+    );
+    final firstSequence = remote.locations.single.sequence;
+    first.dispose();
+
+    final nextTracker = _RiderTracker();
+    final restarted = RiderOperationsController(
+      remote,
+      locationTracker: nextTracker,
+    );
+    await restarted.load();
+    await restarted.startDuty();
+    final nextCapture = captured.add(const Duration(seconds: 1));
+    for (var index = 0; index < 2; index++) {
+      await nextTracker.emit(
+        RiderTrackedPosition(
+          latitude: 13.0828,
+          longitude: 80.2708,
+          accuracyMeters: 12,
+          capturedAt: nextCapture,
+        ),
+      );
+    }
+    expect(remote.locations[1].sequence, greaterThan(firstSequence));
+    expect(remote.locations[2].sequence, remote.locations[1].sequence + 1);
+    expect(remote.locations[1].capturedAt, nextCapture);
+    expect(remote.locations[2].capturedAt, nextCapture);
+    expect(restarted.state.pendingCommands, 0);
+    restarted.dispose();
   });
 
   test('rider location denial remains actionable and opens settings', () async {
@@ -562,6 +627,483 @@ void main() {
     await controller.openLocationSettings();
     expect(tracker.appSettingsOpened, isTrue);
   });
+
+  for (final revoked in ['duty', 'suspended', 'profile', 'denied']) {
+    test('rider refresh revokes location authority after $revoked', () async {
+      final remote = _RiderRemote();
+      final tracker = _RiderTracker();
+      final controller = RiderOperationsController(
+        remote,
+        locationTracker: tracker,
+      );
+      addTearDown(controller.dispose);
+      await controller.load();
+      await controller.startDuty();
+      await tracker.emit(_riderPosition());
+      final latePosition = tracker.onPosition!;
+      switch (revoked) {
+        case 'duty':
+          remote.onDuty = () async => throw _missingRiderRecord;
+        case 'suspended':
+          remote.profileStatus = 'SUSPENDED';
+        case 'profile':
+          remote.firstTime = true;
+        case 'denied':
+          remote.onDuty = () async => throw _riderAccessDenied;
+      }
+
+      await controller.load();
+      expect(controller.state.duty, isNull);
+      expect(tracker.started, isFalse);
+      expect(controller.state.locationStatus, RiderLocationStatus.ready);
+      if (revoked == 'profile' || revoked == 'denied') {
+        expect(controller.state.profile, isNull);
+      }
+      if (revoked == 'suspended') {
+        expect(controller.state.profile?.status, 'SUSPENDED');
+      }
+      await latePosition(_riderPosition());
+      expect(remote.locations, hasLength(1));
+    });
+  }
+
+  test('late rider duty reads cannot undo a newer start or end', () async {
+    final remote = _RiderRemote();
+    final tracker = _RiderTracker();
+    final controller = RiderOperationsController(
+      remote,
+      locationTracker: tracker,
+    );
+    addTearDown(controller.dispose);
+    await controller.load();
+
+    final oldMissingRead = Completer<RiderDuty>();
+    final startReadEntered = Completer<void>();
+    remote.onDuty = () {
+      startReadEntered.complete();
+      return oldMissingRead.future;
+    };
+    final beforeStart = controller.load();
+    await startReadEntered.future;
+    await controller.startDuty();
+    final active = controller.state.duty!;
+    oldMissingRead.completeError(_missingRiderRecord);
+    await beforeStart;
+    expect(controller.state.duty, active);
+    expect(tracker.started, isTrue);
+
+    final oldActiveRead = Completer<RiderDuty>();
+    final endReadEntered = Completer<void>();
+    remote.onDuty = () {
+      endReadEntered.complete();
+      return oldActiveRead.future;
+    };
+    final beforeEnd = controller.load();
+    await endReadEntered.future;
+    final latePosition = tracker.onPosition!;
+    final endResponse = Completer<void>();
+    remote.endGate = endResponse.future;
+    final ending = controller.endDuty();
+    await latePosition(_riderPosition());
+    expect(remote.locations, isEmpty);
+    await controller.load();
+    endResponse.complete();
+    await ending;
+    oldActiveRead.complete(active);
+    await beforeEnd;
+    expect(controller.state.duty?.status, 'OFFLINE');
+    expect(tracker.started, isFalse);
+  });
+
+  test(
+    'rider offline duty read pauses until fresh authority returns',
+    () async {
+      final remote = _RiderRemote();
+      final tracker = _RiderTracker();
+      final controller = RiderOperationsController(
+        remote,
+        locationTracker: tracker,
+      );
+      addTearDown(controller.dispose);
+      await controller.load();
+      await controller.startDuty();
+      final active = controller.state.duty!;
+      final latePosition = tracker.onPosition!;
+      remote.onDuty = () async => throw _riderNetworkDown;
+
+      await controller.load();
+      expect(controller.state.duty, active);
+      expect(controller.state.status, OperationsStatus.offline);
+      expect(controller.state.message, contains('Location sharing is paused'));
+      expect(tracker.started, isFalse);
+      await latePosition(_riderPosition());
+      expect(remote.locations, isEmpty);
+
+      remote.onDuty = () async => active;
+      await controller.load();
+      expect(controller.state.locationStatus, RiderLocationStatus.tracking);
+      await latePosition(_riderPosition());
+      await tracker.emit(_riderPosition());
+      expect(remote.locations, hasLength(1));
+    },
+  );
+
+  test(
+    'failed rider duty end keeps revision but revokes local sharing',
+    () async {
+      final remote = _RiderRemote();
+      final tracker = _RiderTracker();
+      final controller = RiderOperationsController(
+        remote,
+        locationTracker: tracker,
+      );
+      addTearDown(controller.dispose);
+      await controller.load();
+      await controller.startDuty();
+      final revision = controller.state.duty!.revision;
+      final latePosition = tracker.onPosition!;
+      remote.endFailure = _riderNetworkDown;
+
+      await controller.endDuty();
+      expect(controller.state.duty?.revision, revision);
+      expect(controller.state.status, OperationsStatus.offline);
+      expect(tracker.started, isFalse);
+      await latePosition(_riderPosition());
+      expect(remote.locations, isEmpty);
+
+      remote.onDuty = () async => remote.activeDuty!;
+      await controller.load();
+      expect(controller.state.duty?.revision, revision);
+      expect(tracker.started, isFalse);
+
+      remote.endFailure = null;
+      await controller.endDuty();
+      expect(controller.state.duty?.status, 'OFFLINE');
+      expect(remote.endRevisions, [revision, revision, revision]);
+    },
+  );
+
+  test(
+    'rider end conflict refreshes revision and definitive missing clears duty',
+    () async {
+      final remote = _RiderRemote();
+      final tracker = _RiderTracker();
+      final controller = RiderOperationsController(
+        remote,
+        locationTracker: tracker,
+      );
+      addTearDown(controller.dispose);
+      await controller.load();
+      await controller.startDuty();
+      final active = controller.state.duty!;
+      remote.endFailure = const ApiConflictFailure(
+        code: 'FULFILLMENT_CONFLICT',
+        message: 'Duty changed elsewhere.',
+        correlationId: 'rider-duty-conflict',
+        retryable: false,
+        statusCode: 409,
+      );
+      await controller.endDuty();
+      expect(controller.state.duty, active);
+      expect(controller.state.status, OperationsStatus.failure);
+
+      remote.onDuty = () async => RiderDuty(
+        id: active.id,
+        revision: active.revision + 1,
+        status: active.status,
+        zoneId: active.zoneId,
+        activeTasks: active.activeTasks,
+        lastSeenAt: active.lastSeenAt,
+      );
+      await controller.load();
+      expect(tracker.started, isFalse);
+      remote.endFailure = _missingRiderRecord;
+      remote.onDuty = () async => throw _missingRiderRecord;
+      await controller.endDuty();
+      expect(controller.state.duty, isNull);
+      expect(controller.state.status, OperationsStatus.ready);
+      expect(remote.endRevisions, [active.revision, active.revision + 1]);
+    },
+  );
+
+  test(
+    'restart retries a stored end without reopening the GPS stream',
+    () async {
+      final remote = _RiderRemote()..endFailure = _riderNetworkDown;
+      final store = MemoryRiderEndDutyIntentStore();
+      final firstTracker = _RiderTracker();
+      final first = RiderOperationsController(
+        remote,
+        endDutyIntents: store,
+        locationTracker: firstTracker,
+      );
+      await first.load();
+      await first.startDuty();
+      final duty = first.state.duty!;
+      final oldCallback = firstTracker.onPosition!;
+      await first.endDuty();
+      final pending = (await store.read())!;
+      expect(pending.dutyId, duty.id);
+      expect(pending.revision, duty.revision);
+      first.dispose();
+
+      remote.onDuty = () async => duty;
+      remote.endFailure = null;
+      final nextTracker = _RiderTracker();
+      final restarted = RiderOperationsController(
+        remote,
+        endDutyIntents: store,
+        locationTracker: nextTracker,
+      );
+      addTearDown(restarted.dispose);
+      await restarted.load();
+      await oldCallback(_riderPosition());
+
+      expect(remote.endIntents.map((intent) => intent.idempotencyKey), [
+        pending.idempotencyKey,
+        pending.idempotencyKey,
+      ]);
+      expect(await store.read(), isNull);
+      expect(restarted.state.duty?.status, 'OFFLINE');
+      expect(nextTracker.startCount, 0);
+      expect(remote.locations, isEmpty);
+    },
+  );
+
+  test('end immediately stops GPS and waits for durable storage', () async {
+    final remote = _RiderRemote();
+    final store = _BlockedEndIntentStore();
+    final tracker = _RiderTracker();
+    final controller = RiderOperationsController(
+      remote,
+      endDutyIntents: store,
+      locationTracker: tracker,
+    );
+    await controller.load();
+    await controller.startDuty();
+    final oldCallback = tracker.onPosition!;
+    final ending = controller.endDuty();
+    await store.saveStarted.future;
+    expect(tracker.started, isFalse);
+    await oldCallback(_riderPosition());
+    expect(remote.locations, isEmpty);
+    expect(remote.endIntents, isEmpty);
+
+    // A sign-out occurring before the write finishes must not send an old
+    // session's command. The exact intent remains for the next owner login.
+    controller.suspendLocationForSignOut();
+    store.saveReleased.complete();
+    await ending;
+    expect(remote.endIntents, isEmpty);
+    expect(await store.read(), isNotNull);
+    controller.dispose();
+  });
+
+  test(
+    'an older route 404 leaves pending end intact while duty is active',
+    () async {
+      final remote = _RiderRemote()..endFailure = _missingRiderRecord;
+      final store = MemoryRiderEndDutyIntentStore();
+      final tracker = _RiderTracker();
+      final controller = RiderOperationsController(
+        remote,
+        endDutyIntents: store,
+        locationTracker: tracker,
+      );
+      addTearDown(controller.dispose);
+      await controller.load();
+      await controller.startDuty();
+      final duty = controller.state.duty!;
+      remote.onDuty = () async => duty;
+      await controller.endDuty();
+      expect((await store.read())?.dutyId, duty.id);
+      expect(controller.state.duty, duty);
+      expect(tracker.started, isFalse);
+
+      // An established duty read now proves that the previously active duty
+      // ended even if its command response was lost.
+      remote.onDuty = () async => throw _missingRiderRecord;
+      await controller.load();
+      expect(await store.read(), isNull);
+      expect(controller.state.duty, isNull);
+      expect(remote.endIntents, hasLength(1));
+    },
+  );
+
+  test('a new duty does not receive an older pending end command', () async {
+    final remote = _RiderRemote();
+    final store = MemoryRiderEndDutyIntentStore();
+    await store.save(RiderEndDutyIntent(dutyId: 'previous-duty', revision: 1));
+    final active = await remote.startDuty('600001');
+    remote.onDuty = () async => active;
+    final tracker = _RiderTracker();
+    final controller = RiderOperationsController(
+      remote,
+      endDutyIntents: store,
+      locationTracker: tracker,
+    );
+    addTearDown(controller.dispose);
+    await controller.load();
+    expect(await store.read(), isNull);
+    expect(remote.endIntents, isEmpty);
+    await tracker.emit(_riderPosition());
+    expect(remote.locationDutyIds, [active.id]);
+  });
+
+  test('a bound GPS route rejection pauses and retires its callback', () async {
+    final remote = _RiderRemote();
+    final tracker = _RiderTracker();
+    final controller = RiderOperationsController(
+      remote,
+      locationTracker: tracker,
+    );
+    addTearDown(controller.dispose);
+    await controller.load();
+    await controller.startDuty();
+    final callback = tracker.onPosition!;
+    remote.locationFailure = _missingRiderRecord;
+    await expectLater(callback(_riderPosition()), throwsA(_missingRiderRecord));
+    expect(controller.state.locationStatus, RiderLocationStatus.ready);
+    expect(tracker.started, isFalse);
+    await callback(_riderPosition());
+    expect(remote.locations, hasLength(1));
+  });
+
+  test(
+    'authoritative rider revocation cancels an unresolved tracker start',
+    () async {
+      final remote = _RiderRemote();
+      final tracker = _RiderTracker();
+      final controller = RiderOperationsController(
+        remote,
+        locationTracker: tracker,
+      );
+      addTearDown(controller.dispose);
+      await controller.load();
+      final active = await remote.startDuty('600001');
+      remote.onDuty = () async => active;
+      final pendingPermission = Completer<void>();
+      final permissionEntered = Completer<void>();
+      tracker.startGate = pendingPermission.future;
+      tracker.startEntered = permissionEntered;
+      final restoring = controller.load();
+      await permissionEntered.future;
+      final earlierStops = tracker.stopCount;
+
+      remote.onDuty = () async => throw _missingRiderRecord;
+      await controller.load();
+      expect(tracker.stopCount, greaterThan(earlierStops));
+      expect(controller.state.duty, isNull);
+      pendingPermission.complete();
+      await restoring;
+      expect(tracker.started, isFalse);
+      expect(remote.locations, isEmpty);
+    },
+  );
+
+  test(
+    'rider stream failure pauses sharing and ignores retired callbacks',
+    () async {
+      final remote = _RiderRemote();
+      final tracker = _RiderTracker();
+      final controller = RiderOperationsController(
+        remote,
+        locationTracker: tracker,
+      );
+      addTearDown(controller.dispose);
+      await controller.load();
+      await controller.startDuty();
+      final active = controller.state.duty!;
+      final oldPosition = tracker.onPosition!;
+      final oldFailure = tracker.onFailure!;
+      const denied = RiderLocationException(
+        RiderLocationIssue.permissionDenied,
+        'Location access changed.',
+      );
+
+      oldFailure(denied);
+      await oldPosition(_riderPosition());
+      expect(remote.locations, isEmpty);
+      expect(
+        controller.state.locationStatus,
+        RiderLocationStatus.permissionDenied,
+      );
+      await controller.openLocationSettings();
+      expect(tracker.appSettingsOpened, isTrue);
+
+      remote.onDuty = () async => active;
+      await controller.load();
+      oldFailure(denied);
+      await oldPosition(_riderPosition());
+      await tracker.emit(_riderPosition());
+      expect(controller.state.locationStatus, RiderLocationStatus.tracking);
+      expect(remote.locations, hasLength(1));
+    },
+  );
+
+  test(
+    'server location denial revokes the rider stream and cached duty',
+    () async {
+      final remote = _RiderRemote();
+      final tracker = _RiderTracker();
+      final controller = RiderOperationsController(
+        remote,
+        locationTracker: tracker,
+      );
+      addTearDown(controller.dispose);
+      await controller.load();
+      await controller.startDuty();
+      final latePosition = tracker.onPosition!;
+      remote.locationFailure = _riderAccessDenied;
+
+      await expectLater(
+        tracker.emit(_riderPosition()),
+        throwsA(_riderAccessDenied),
+      );
+      expect(controller.state.duty, isNull);
+      expect(controller.state.status, OperationsStatus.failure);
+      expect(tracker.started, isFalse);
+      await latePosition(_riderPosition());
+      expect(remote.locations, hasLength(1));
+    },
+  );
+
+  test(
+    'rider sign-out immediately cancels the scoped location request',
+    () async {
+      final remote = _RiderRemote();
+      final tracker = _RiderTracker();
+      final controller = RiderOperationsController(
+        remote,
+        locationTracker: tracker,
+      );
+      addTearDown(controller.dispose);
+      await controller.load();
+      await controller.startDuty();
+      final active = controller.state.duty!;
+      final latePosition = tracker.onPosition!;
+      final sent = Completer<ApiCancellationToken>();
+      remote.onCancellableLocation = (token) async {
+        sent.complete(token);
+        await token.whenCancelled;
+        throw const ApiCancellationFailure(correlationId: 'rider-signout');
+      };
+      final publishing = tracker.emit(_riderPosition());
+      final cancellation = await sent.future;
+
+      controller.suspendLocationForSignOut();
+      expect(cancellation.isCancelled, isTrue);
+      expect(controller.state.duty, isNull);
+      expect(tracker.started, isFalse);
+      await publishing;
+      remote.onDuty = () async => active;
+      await controller.load();
+      await controller.startDuty();
+      await latePosition(_riderPosition());
+      expect(controller.state.duty, isNull);
+      expect(remote.locations, hasLength(1));
+    },
+  );
 
   test('rider POD validates every server-required evidence type', () {
     final remote = _RiderRemote();
@@ -680,7 +1222,12 @@ void main() {
       ),
     );
     await tester.pumpAndSettle();
-    expect(find.text('Location ready'), findsOneWidget);
+    expect(find.text('Location sharing is off'), findsOneWidget);
+    expect(
+      find.text('Location is shared only while you’re on duty.'),
+      findsOneWidget,
+    );
+    expect(find.text('Location ready'), findsNothing);
     expect(tester.takeException(), isNull);
     vendor.dispose();
     rider.dispose();
@@ -710,6 +1257,18 @@ void main() {
       );
       await tester.pumpAndSettle();
 
+      await tester.enterText(
+        find.byKey(const ValueKey('vendor-business-name')),
+        'Local Services',
+      );
+      await tester.enterText(
+        find.byKey(const ValueKey('vendor-contact-name')),
+        'Local Vendor',
+      );
+      await tester.enterText(
+        find.byKey(const ValueKey('vendor-business-type')),
+        'Local services',
+      );
       await tester.tap(find.byKey(const ValueKey('vendor-register')));
       await tester.pumpAndSettle();
       final verify = find.widgetWithText(TextButton, 'Verify');
@@ -768,6 +1327,46 @@ void main() {
       expect(controller.state.application?.bankStatus, 'PENDING_VERIFICATION');
     },
   );
+
+  testWidgets('approved vendor shows approval without an onboarding prompt', (
+    tester,
+  ) async {
+    final remote = _VendorRemote()
+      ..value = const VendorApplication(
+        id: 'vendor-approved-with-sparse-records',
+        revision: 8,
+        status: 'APPROVED',
+        businessName: 'Approved Shop',
+        documents: [],
+        zoneCount: 0,
+        bankStatus: 'VERIFIED',
+        verified: true,
+        allowedActions: {},
+      );
+    final controller = VendorOperationsController(remote);
+    await controller.loadAll();
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: VendorOperationsView(
+            controller: controller,
+            destination: const RoleDestination(
+              id: 'profile',
+              label: 'Profile',
+              icon: Icons.person_outline,
+              capability: RoleCapability.profile,
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.text('Your business is approved'), findsOneWidget);
+    expect(find.text('Bank verification'), findsOneWidget);
+    expect(find.byType(LinearProgressIndicator), findsNothing);
+    expect(find.textContaining('OCR review'), findsNothing);
+    expect(find.text('3. Service zones'), findsNothing);
+  });
 
   testWidgets('vendor onboarding supports document resubmission', (
     tester,
@@ -915,8 +1514,16 @@ void main() {
       find.byKey(const ValueKey('rider-registration-zones')),
       '600001,600002',
     );
-    await tester.tap(find.byKey(const ValueKey('rider-duty-location-consent')));
-    await tester.tap(find.byKey(const ValueKey('rider-submit-registration')));
+    final locationConsent = find.byKey(
+      const ValueKey('rider-duty-location-consent'),
+    );
+    await tester.ensureVisible(locationConsent);
+    await tester.pumpAndSettle();
+    await tester.tap(locationConsent);
+    final submit = find.byKey(const ValueKey('rider-submit-registration'));
+    await tester.ensureVisible(submit);
+    await tester.pumpAndSettle();
+    await tester.tap(submit);
     await tester.pumpAndSettle();
 
     expect(provider.calls, 1);
@@ -1089,6 +1696,9 @@ void main() {
 }
 
 final class _FoodRemote implements FoodRemote {
+  String? lastPostalCode;
+  String? lastQuotePostalCode;
+  int placedOrders = 0;
   bool refund = false;
   final restaurant = const FoodRestaurant(
     id: 'restaurant-saravana',
@@ -1143,9 +1753,11 @@ final class _FoodRemote implements FoodRemote {
   );
 
   @override
-  Future<List<FoodRestaurant>> restaurants(String postalCode) async => [
-    restaurant,
-  ];
+  Future<List<FoodRestaurant>> restaurants(String postalCode) async {
+    lastPostalCode = postalCode;
+    return [restaurant];
+  }
+
   @override
   Future<List<FoodMenuItem>> menu(String restaurantId) async => [item];
   @override
@@ -1153,23 +1765,30 @@ final class _FoodRemote implements FoodRemote {
     required String restaurantId,
     required String postalCode,
     required List<FoodCartLineRequest> lines,
-  }) async => FoodCart(
-    id: 'food-cart-001',
-    revision: 1,
-    restaurant: restaurant,
-    lines: const [
-      {'menu_item_id': 'menu-meals', 'quantity': 2},
-    ],
-    subtotal: const CatalogMoney(amountMinor: 39000, currency: 'INR'),
-    deliveryFee: const CatalogMoney(amountMinor: 2500, currency: 'INR'),
-    tax: const CatalogMoney(amountMinor: 1950, currency: 'INR'),
-    total: const CatalogMoney(amountMinor: 43450, currency: 'INR'),
-    pricingVersion: 'food-pricing-v1',
-    expiresAt: DateTime.now().toUtc().add(const Duration(minutes: 5)),
-  );
+  }) async {
+    lastQuotePostalCode = postalCode;
+    return FoodCart(
+      id: 'food-cart-001',
+      revision: 1,
+      restaurant: restaurant,
+      lines: const [
+        {'menu_item_id': 'menu-meals', 'quantity': 2},
+      ],
+      subtotal: const CatalogMoney(amountMinor: 39000, currency: 'INR'),
+      deliveryFee: const CatalogMoney(amountMinor: 2500, currency: 'INR'),
+      tax: const CatalogMoney(amountMinor: 1950, currency: 'INR'),
+      total: const CatalogMoney(amountMinor: 43450, currency: 'INR'),
+      pricingVersion: 'food-pricing-v1',
+      expiresAt: DateTime.now().toUtc().add(const Duration(minutes: 5)),
+    );
+  }
+
   @override
-  Future<FoodOrder> placeOrder(String cartId, String paymentMethod) async =>
-      orderValue;
+  Future<FoodOrder> placeOrder(String cartId, String paymentMethod) async {
+    placedOrders++;
+    return orderValue;
+  }
+
   @override
   Future<FoodOrder> order(String id) async => orderValue;
   @override
@@ -1436,13 +2055,62 @@ final class _VendorRemote implements VendorOperationsRemote {
       };
 }
 
-final class _RiderRemote implements RiderOperationsRemote {
-  bool failAccept = true;
+const _missingRiderRecord = ApiUnknownFailure(
+  code: 'FULFILLMENT_NOT_FOUND',
+  message: 'No active duty.',
+  correlationId: 'rider-duty-missing',
+  retryable: false,
+  statusCode: 404,
+);
+const _riderAccessDenied = ApiAuthorizationFailure(
+  code: 'FULFILLMENT_FORBIDDEN',
+  message: 'Rider access denied.',
+  correlationId: 'rider-duty-denied',
+  statusCode: 403,
+);
+const _riderNetworkDown = ApiTransportFailure(correlationId: 'rider-offline');
+
+final class _BlockedEndIntentStore implements RiderEndDutyIntentStore {
+  final _delegate = MemoryRiderEndDutyIntentStore();
+  final saveStarted = Completer<void>();
+  final saveReleased = Completer<void>();
+
+  @override
+  Future<RiderEndDutyIntent?> read() => _delegate.read();
+
+  @override
+  Future<void> save(RiderEndDutyIntent intent) async {
+    saveStarted.complete();
+    await saveReleased.future;
+    await _delegate.save(intent);
+  }
+
+  @override
+  Future<bool> remove(RiderEndDutyIntent intent) => _delegate.remove(intent);
+}
+
+RiderTrackedPosition _riderPosition() => RiderTrackedPosition(
+  latitude: 13.0827,
+  longitude: 80.2707,
+  accuracyMeters: 12,
+  capturedAt: DateTime.now().toUtc(),
+);
+
+final class _RiderRemote
+    implements RiderOperationsRemote, RiderCancellableLocationRemote {
   bool firstTime = false;
   Map<String, Object?>? registrationPayload;
-  final List<int> recoveredSequences = [];
+  final List<int> endRevisions = [];
+  final List<RiderEndDutyIntent> endIntents = [];
   final List<RiderLocationCommand> locations = [];
+  final List<String> locationDutyIds = [];
   RiderDuty? activeDuty;
+  String? profileStatus;
+  Future<RiderDuty> Function()? onDuty;
+  Future<void>? endGate;
+  ApiFailure? endFailure;
+  ApiFailure? locationFailure;
+  Future<void> Function(ApiCancellationToken)? onCancellableLocation;
   final profileValue = const RiderProfile(
     id: 'rider-profile-001',
     revision: 2,
@@ -1475,7 +2143,20 @@ final class _RiderRemote implements RiderOperationsRemote {
     if (firstTime && registrationPayload == null) {
       throw StateError('not registered');
     }
-    return profileValue;
+    final value = profileValue;
+    return profileStatus == null
+        ? value
+        : RiderProfile(
+            id: value.id,
+            revision: value.revision + 1,
+            status: profileStatus!,
+            fullName: value.fullName,
+            vehicleNumber: value.vehicleNumber,
+            bankStatus: value.bankStatus,
+            zones: value.zones,
+            maxConcurrent: value.maxConcurrent,
+            allowedActions: const {},
+          );
   }
 
   @override
@@ -1495,7 +2176,8 @@ final class _RiderRemote implements RiderOperationsRemote {
   }
 
   @override
-  Future<RiderDuty> duty() async => throw StateError('off duty');
+  Future<RiderDuty> duty() async =>
+      onDuty?.call() ?? (throw StateError('off duty'));
   @override
   Future<RiderDuty> startDuty(String zoneId) async => activeDuty = RiderDuty(
     id: 'duty-001',
@@ -1506,55 +2188,65 @@ final class _RiderRemote implements RiderOperationsRemote {
     lastSeenAt: DateTime.now().toUtc(),
   );
   @override
-  Future<RiderDuty> endDuty(int revision) async => activeDuty = RiderDuty(
-    id: 'duty-001',
-    revision: revision + 1,
-    status: 'OFFLINE',
-    zoneId: '600001',
-    activeTasks: 0,
-    lastSeenAt: DateTime.now().toUtc(),
-  );
+  Future<RiderDuty> endDuty(RiderEndDutyIntent intent) async {
+    final revision = intent.revision;
+    endIntents.add(intent);
+    endRevisions.add(revision);
+    await endGate;
+    if (endFailure case final error?) throw error;
+    return activeDuty = RiderDuty(
+      id: intent.dutyId,
+      revision: revision + 1,
+      status: 'OFFLINE',
+      zoneId: '600001',
+      activeTasks: 0,
+      lastSeenAt: DateTime.now().toUtc(),
+    );
+  }
+
   @override
   Future<List<RiderTask>> offers() async => [taskValue];
   @override
   Future<List<RiderTask>> tasks() async => taskValues;
   @override
-  Future<RiderTask> accept(RiderTask task) async {
-    if (failAccept) {
-      failAccept = false;
-      throw const ApiTransportFailure(correlationId: 'offline-test');
-    }
-    return task;
-  }
-
-  @override
-  Future<List<Map<String, Object?>>> recover(
-    List<RiderOfflineCommand> commands,
+  Future<void> updateLocation(
+    String dutyId,
+    RiderLocationCommand command,
   ) async {
-    recoveredSequences.addAll(commands.map((value) => value.deviceSequence));
-    return [
-      for (final command in commands)
-        {'command_id': command.commandId, 'status': 'APPLIED'},
-    ];
+    locationDutyIds.add(dutyId);
+    locations.add(command);
+    if (locationFailure case final error?) throw error;
   }
 
   @override
-  Future<void> updateLocation(RiderLocationCommand command) async {
-    locations.add(command);
+  Future<void> updateLocationWithCancellation(
+    String dutyId,
+    RiderLocationCommand command,
+    ApiCancellationToken cancellation,
+  ) async {
+    await updateLocation(dutyId, command);
+    await onCancellableLocation?.call(cancellation);
   }
 
   @override
   dynamic noSuchMethod(Invocation invocation) => super.noSuchMethod(invocation);
 }
 
-final class _RiderTracker implements RiderLocationTracker {
+final class _RiderTracker implements RiderLocationFailureTracker {
   _RiderTracker({this.startError});
 
   final RiderLocationException? startError;
   Future<void> Function(RiderTrackedPosition)? _onPosition;
+  Future<void> Function(RiderTrackedPosition)? get onPosition => _onPosition;
+  void Function(RiderLocationException)? onFailure;
   bool get started => _onPosition != null;
   bool appSettingsOpened = false;
   bool serviceSettingsOpened = false;
+  Future<void>? startGate;
+  Completer<void>? startEntered;
+  int startCount = 0;
+  int stopCount = 0;
+  int _generation = 0;
 
   @override
   Future<void> openAppSettings() async {
@@ -1570,8 +2262,22 @@ final class _RiderTracker implements RiderLocationTracker {
   Future<void> start(
     Future<void> Function(RiderTrackedPosition position) onPosition,
   ) async {
+    startCount++;
     if (startError != null) throw startError!;
+    final generation = ++_generation;
+    startEntered?.complete();
+    await startGate;
+    if (generation != _generation) return;
     _onPosition = onPosition;
+  }
+
+  @override
+  Future<void> startWithFailureReporting(
+    Future<void> Function(RiderTrackedPosition position) onPosition,
+    void Function(RiderLocationException error) onFailure,
+  ) async {
+    await start(onPosition);
+    if (identical(_onPosition, onPosition)) this.onFailure = onFailure;
   }
 
   Future<void> emit(RiderTrackedPosition position) async {
@@ -1580,7 +2286,10 @@ final class _RiderTracker implements RiderLocationTracker {
 
   @override
   Future<void> stop() async {
+    _generation++;
+    stopCount++;
     _onPosition = null;
+    onFailure = null;
   }
 }
 

@@ -1,3 +1,4 @@
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/services.dart';
@@ -39,7 +40,8 @@ final class ImagePickerCommunityVisualSource
       XFile? file = await _recoverInterruptedCapture(kind);
       file ??= switch (kind) {
         CommunityMediaKind.storyImage ||
-        CommunityMediaKind.classifiedImage => await _picker.pickImage(
+        CommunityMediaKind.classifiedImage ||
+        CommunityMediaKind.homeImage => await _picker.pickImage(
           source: ImageSource.camera,
           preferredCameraDevice: CameraDevice.rear,
           imageQuality: 85,
@@ -94,16 +96,74 @@ final class ImagePickerCommunityVisualSource
   }
 }
 
-/// Records a mono AAC voice note into the app's temporary directory. The
-/// temporary file is deleted after it is read, cancelled, or disposed.
-final class RecordCommunityVoiceSource implements CommunityVoiceCaptureSource {
-  RecordCommunityVoiceSource({AudioRecorder? recorder})
-    : _recorder = recorder ?? AudioRecorder();
+/// Injectable native boundary: tests exercise lifecycle/cleanup without ever
+/// requesting a real microphone or manufacturing a production recording.
+abstract interface class CommunityVoiceRecorder {
+  Future<bool> hasPermission();
+  Future<void> start(String path);
+  Future<String?> stop();
+  Future<void> cancel();
+  Future<void> dispose();
+}
 
+final class NativeCommunityVoiceRecorder implements CommunityVoiceRecorder {
+  NativeCommunityVoiceRecorder([AudioRecorder? recorder])
+    : _recorder = recorder ?? AudioRecorder();
   final AudioRecorder _recorder;
-  String? _activePath;
+  @override
+  Future<bool> hasPermission() => _recorder.hasPermission();
+  @override
+  Future<void> start(String path) => _recorder.start(
+    const RecordConfig(
+      encoder: AudioEncoder.aacLc,
+      bitRate: 64000,
+      sampleRate: 24000,
+      numChannels: 1,
+      autoGain: true,
+      echoCancel: true,
+      noiseSuppress: true,
+    ),
+    path: path,
+  );
+  @override
+  Future<String?> stop() => _recorder.stop();
+  @override
+  Future<void> cancel() => _recorder.cancel();
+  @override
+  Future<void> dispose() => _recorder.dispose();
+}
+
+/// Records AAC in an isolated app temporary directory. Size is checked before
+/// reading bytes, and cancellation invalidates an in-flight permission/start/stop.
+/// A native-side safety timer also cancels capture if the UI is backgrounded or
+/// suspended before it can enforce its sixty-second recording limit.
+final class RecordCommunityVoiceSource implements CommunityVoiceCaptureSource {
+  RecordCommunityVoiceSource({
+    AudioRecorder? recorder,
+    CommunityVoiceRecorder? backend,
+    Directory? temporaryRoot,
+    Duration hardLimit = const Duration(seconds: 61),
+    Duration Function()? elapsed,
+  }) : _recorder = backend ?? NativeCommunityVoiceRecorder(recorder),
+       _temporaryRoot = temporaryRoot ?? Directory.systemTemp,
+       _hardLimit = hardLimit,
+       _elapsedOverride = elapsed {
+    if (hardLimit <= Duration.zero || hardLimit > const Duration(seconds: 61)) {
+      throw const FormatException('Invalid voice capture limit.');
+    }
+  }
+  final CommunityVoiceRecorder _recorder;
+  final Directory _temporaryRoot;
+  final Duration _hardLimit;
+  final Duration Function()? _elapsedOverride;
+  Directory? _activeDirectory;
   Stopwatch? _elapsed;
-  bool _disposed = false;
+  Timer? _hardStop;
+  bool _disposed = false,
+      _starting = false,
+      _stopping = false,
+      _timedOut = false;
+  int _generation = 0;
 
   @override
   Future<void> start() async {
@@ -113,69 +173,127 @@ final class RecordCommunityVoiceSource implements CommunityVoiceCaptureSource {
         'The microphone recorder is no longer available.',
       );
     }
-    if (_activePath != null) {
+    if (_starting || _stopping || _activeDirectory != null) {
       throw const CommunityCaptureException(
         CommunityCaptureIssue.recordingConflict,
         'A voice recording is already active.',
       );
     }
-    if (!await _recorder.hasPermission()) {
-      throw const CommunityCaptureException(
-        CommunityCaptureIssue.permissionDenied,
-        'Microphone permission is required to record a voice note.',
-      );
-    }
-    final path = _temporaryPath();
+    _starting = true;
+    _timedOut = false;
+    final generation = ++_generation;
+    Directory? directory;
     try {
+      if (!await _recorder.hasPermission()) {
+        throw const CommunityCaptureException(
+          CommunityCaptureIssue.permissionDenied,
+          'Microphone permission is required to record a voice note.',
+        );
+      }
+      if (_disposed || generation != _generation) {
+        throw const CommunityCaptureException(
+          CommunityCaptureIssue.recordingConflict,
+          'Voice recording was cancelled.',
+        );
+      }
+      directory = await _temporaryRoot.createTemp('planext4u-voice-');
+      if (_disposed || generation != _generation) {
+        throw const CommunityCaptureException(
+          CommunityCaptureIssue.recordingConflict,
+          'Voice recording was cancelled.',
+        );
+      }
+      _activeDirectory = directory;
       await _recorder.start(
-        const RecordConfig(
-          encoder: AudioEncoder.aacLc,
-          bitRate: 64000,
-          sampleRate: 24000,
-          numChannels: 1,
-          autoGain: true,
-          echoCancel: true,
-          noiseSuppress: true,
-        ),
-        path: path,
+        '${directory.path}${Platform.pathSeparator}voice.m4a',
       );
-      _activePath = path;
+      if (_disposed || generation != _generation) {
+        await _recorder.cancel();
+        throw const CommunityCaptureException(
+          CommunityCaptureIssue.recordingConflict,
+          'Voice recording was cancelled.',
+        );
+      }
       _elapsed = Stopwatch()..start();
-    } on PlatformException catch (error) {
-      await _deleteIfPresent(path);
-      throw _platformFailure(error, microphone: true);
-    } catch (_) {
-      await _deleteIfPresent(path);
+      _hardStop = Timer(_hardLimit, () {
+        if (generation != _generation) return;
+        _timedOut = true;
+        unawaited(
+          cancel().catchError((Object _) {
+            /* Cleanup remains in cancel's finally block. */
+          }),
+        );
+      });
+    } catch (error) {
+      try {
+        if (directory != null) await _recorder.cancel();
+      } catch (_) {
+        /* Release and cleanup are still attempted. */
+      }
+      if (identical(_activeDirectory, directory)) _activeDirectory = null;
+      await _deleteDirectory(directory);
+      if (error is CommunityCaptureException) rethrow;
+      if (error is PlatformException) {
+        throw _platformFailure(error, microphone: true);
+      }
       throw const CommunityCaptureException(
         CommunityCaptureIssue.unavailable,
         'The device microphone is unavailable.',
       );
+    } finally {
+      _starting = false;
     }
   }
 
   @override
   Future<CommunityBinaryMedia?> stop() async {
-    final fallbackPath = _activePath;
-    final stopwatch = _elapsed;
-    if (fallbackPath == null || stopwatch == null) {
-      throw const CommunityCaptureException(
+    final directory = _activeDirectory, stopwatch = _elapsed;
+    if (directory == null || stopwatch == null || _stopping) {
+      throw CommunityCaptureException(
         CommunityCaptureIssue.recordingConflict,
-        'No voice recording is active.',
+        _timedOut
+            ? 'The recording limit was reached. Record a new voice note.'
+            : 'No voice recording is active.',
       );
     }
-    _activePath = null;
+    final generation = _generation;
+    final path = '${directory.path}${Platform.pathSeparator}voice.m4a';
+    _stopping = true;
+    _hardStop?.cancel();
+    _hardStop = null;
+    _activeDirectory = null;
     _elapsed = null;
     stopwatch.stop();
-    String? outputPath;
     try {
-      outputPath = await _recorder.stop();
-      if (outputPath == null) return null;
-      final file = File(outputPath);
+      final output = await _recorder.stop();
+      if (output == null || generation != _generation || _disposed) return null;
+      if (output != path) {
+        throw const CommunityCaptureException(
+          CommunityCaptureIssue.invalidEvidence,
+          'The recorder returned an unexpected file.',
+        );
+      }
+      final elapsed = _elapsedOverride?.call() ?? stopwatch.elapsed;
+      final file = File(path);
+      final size = await file.length();
+      if (elapsed <= Duration.zero ||
+          elapsed > CommunityMediaCoordinator.maxVoiceDuration ||
+          size <= 0 ||
+          size > CommunityMediaCoordinator.maxVoiceBytes) {
+        throw const CommunityCaptureException(
+          CommunityCaptureIssue.invalidEvidence,
+          'Voice notes must be within sixty seconds and the upload size limit.',
+        );
+      }
+      final bytes = await file.readAsBytes();
+      if (generation != _generation || _disposed) return null;
       return CommunityBinaryMedia(
-        bytes: await file.readAsBytes(),
+        bytes: bytes,
         contentType: 'audio/mp4',
-        duration: stopwatch.elapsed,
+        duration: elapsed,
       );
+    } on CommunityCaptureException {
+      rethrow;
     } on PlatformException catch (error) {
       throw _platformFailure(error, microphone: true);
     } catch (_) {
@@ -184,38 +302,42 @@ final class RecordCommunityVoiceSource implements CommunityVoiceCaptureSource {
         'The voice recording could not be completed.',
       );
     } finally {
-      await _deleteIfPresent(outputPath ?? fallbackPath);
+      _stopping = false;
+      await _deleteDirectory(directory);
     }
   }
 
   @override
   Future<void> cancel() async {
-    final path = _activePath;
-    _activePath = null;
+    ++_generation;
+    _hardStop?.cancel();
+    _hardStop = null;
+    final directory = _activeDirectory;
+    _activeDirectory = null;
     _elapsed?.stop();
     _elapsed = null;
-    if (path == null) return;
     try {
-      await _recorder.cancel();
+      if (directory != null || _stopping) await _recorder.cancel();
     } finally {
-      await _deleteIfPresent(path);
+      await _deleteDirectory(directory);
     }
   }
 
   @override
   Future<void> dispose() async {
     if (_disposed) return;
-    await cancel();
     _disposed = true;
-    await _recorder.dispose();
+    try {
+      await cancel();
+    } finally {
+      await _recorder.dispose();
+    }
   }
 
-  static String _temporaryPath() =>
-      '${Directory.systemTemp.path}/planext4u-voice-${DateTime.now().microsecondsSinceEpoch}.m4a';
-
-  static Future<void> _deleteIfPresent(String path) async {
-    final file = File(path);
-    if (await file.exists()) await file.delete();
+  static Future<void> _deleteDirectory(Directory? directory) async {
+    if (directory != null && await directory.exists()) {
+      await directory.delete(recursive: true);
+    }
   }
 }
 

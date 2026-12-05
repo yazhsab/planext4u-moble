@@ -3,6 +3,7 @@ import 'dart:typed_data';
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:planext4u_experience/planext4u_experience.dart';
+import 'package:planext4u_api_client/planext4u_api_client.dart';
 
 void main() {
   group('community media coordinator', () {
@@ -237,6 +238,63 @@ void main() {
       expect(find.text('Voice note sent.'), findsOneWidget);
     });
 
+    testWidgets(
+      'quarantined voice is pending review and timeout retries never recapture audio',
+      (tester) async {
+        final remote = _CommunityRemote()
+          ..voiceState = 'QUARANTINED'
+          ..messageState = 'PENDING_REVIEW'
+          ..failPrepare = true;
+        final voice = _VoiceSource(
+          CommunityBinaryMedia(
+            bytes: Uint8List.fromList([1, 2, 3]),
+            contentType: 'audio/mp4',
+            duration: const Duration(seconds: 5),
+          ),
+        );
+        final uploader = _Uploader();
+        final coordinator = _coordinator(voice: voice, uploader: uploader);
+        final controller = Phase5Controller(remote: remote);
+        await tester.pumpWidget(
+          MaterialApp(
+            home: CustomerConversationScreen(
+              controller: controller,
+              conversation: _conversation,
+              mediaCoordinator: coordinator,
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        await tester.tap(find.byKey(const ValueKey('phase5-voice-note')));
+        await tester.pump();
+        await tester.tap(find.byKey(const ValueKey('phase5-voice-note')));
+        await tester.pumpAndSettle();
+        expect(remote.prepareKeys, hasLength(1));
+        expect(find.text('Voice note sent.'), findsNothing);
+        remote.failPrepare = false;
+        remote.failSend = true;
+        await tester.tap(find.byKey(const ValueKey('phase5-retry-voice-note')));
+        await tester.pumpAndSettle();
+        expect(remote.prepareKeys[0], remote.prepareKeys[1]);
+        expect(remote.mediaKinds, ['VOICE']);
+        remote.failSend = false;
+        await tester.tap(find.byKey(const ValueKey('phase5-retry-voice-note')));
+        await tester.pumpAndSettle();
+        expect(remote.sendKeys[0], remote.sendKeys[1]);
+        expect(voice.starts, 1);
+        expect(uploader.uploadCount, 1);
+        expect(find.text('Voice note awaiting safety review.'), findsOneWidget);
+        expect(find.text('Voice note sent.'), findsNothing);
+        expect(
+          find.byKey(const ValueKey('phase5-retry-voice-note')),
+          findsNothing,
+        );
+        await tester.pumpWidget(const SizedBox.shrink());
+        controller.dispose();
+        await coordinator.dispose();
+      },
+    );
+
     testWidgets('includes captured classified photos in the submission', (
       tester,
     ) async {
@@ -276,12 +334,16 @@ void main() {
       );
       await tester.tap(find.byKey(const ValueKey('capture-classified-photo')));
       await tester.pumpAndSettle();
-      expect(find.text('1 of 5 safety-scanned photos'), findsOneWidget);
+      expect(find.text('1 of 5 ad photos'), findsOneWidget);
       await tester.tap(find.byKey(const ValueKey('classified-next-2')));
       await tester.pumpAndSettle();
       await tester.enterText(
         find.byKey(const ValueKey('classified-contact')),
         '9876543210',
+      );
+      await tester.enterText(
+        find.byKey(const ValueKey('classified-locality')),
+        'Mylapore',
       );
       await tester.tap(find.byKey(const ValueKey('submit-classified')));
       await tester.pumpAndSettle();
@@ -320,9 +382,13 @@ final class _VoiceSource implements CommunityVoiceCaptureSource {
 
   final CommunityBinaryMedia? result;
   bool active = false;
+  int starts = 0;
 
   @override
-  Future<void> start() async => active = true;
+  Future<void> start() async {
+    starts++;
+    active = true;
+  }
 
   @override
   Future<CommunityBinaryMedia?> stop() async {
@@ -352,12 +418,41 @@ final class _Uploader implements CommunityMediaUploader {
   }
 }
 
-final class _CommunityRemote extends Fake implements Phase5Remote {
+final class _CommunityRemote extends Fake
+    implements Phase5Remote, SocialVoiceDraftRemote {
+  String voiceState = "READY", messageState = "DELIVERED";
+  bool failPrepare = false, failSend = false;
+  final prepareKeys = <String>[], sendKeys = <String>[];
   final mediaKinds = <String>[];
   final ephemeralKinds = <String>[];
   Map<String, Object?>? lastClassified;
   String? lastMessageBody;
   String? lastVoiceMediaId;
+
+  @override
+  Future<SocialMediaJob> createVoiceMedia(
+    String assetId, {
+    required String idempotencyKey,
+  }) async {
+    prepareKeys.add(idempotencyKey);
+    if (failPrepare) {
+      throw const ApiTimeoutFailure(correlationId: 'voice-prepare-timeout');
+    }
+    return createMedia(assetId, 'VOICE');
+  }
+
+  @override
+  Future<SocialMessage> sendVoiceMessage(
+    String cid,
+    String job, {
+    required String idempotencyKey,
+  }) async {
+    sendKeys.add(idempotencyKey);
+    if (failSend) {
+      throw const ApiTimeoutFailure(correlationId: 'voice-send-timeout');
+    }
+    return sendMessage(cid, '', voiceMediaId: job);
+  }
 
   @override
   Future<List<SocialEphemeral>> ephemeral() async => const [];
@@ -368,7 +463,7 @@ final class _CommunityRemote extends Fake implements Phase5Remote {
     return SocialMediaJob(
       id: 'media-job-${mediaKinds.length.toString().padLeft(3, '0')}',
       kind: kind,
-      state: 'READY',
+      state: kind == 'VOICE' ? voiceState : 'READY',
       scanStatus: 'CLEAN',
     );
   }
@@ -432,7 +527,7 @@ final class _CommunityRemote extends Fake implements Phase5Remote {
       senderId: 'customer-001',
       body: body,
       voiceMediaId: voiceMediaId ?? '',
-      status: 'DELIVERED',
+      status: messageState,
       createdAt: DateTime.utc(2026, 9, 2),
     );
   }

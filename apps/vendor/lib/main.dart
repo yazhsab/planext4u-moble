@@ -4,11 +4,13 @@ import 'dart:ui';
 import 'package:firebase_auth/firebase_auth.dart';
 import 'package:firebase_core/firebase_core.dart';
 import 'package:flutter/material.dart';
+import 'package:planext4u_api_client/planext4u_api_client.dart';
 import 'package:planext4u_config/planext4u_config.dart';
 import 'package:planext4u_core/planext4u_core.dart';
 import 'package:planext4u_design_system/planext4u_design_system.dart';
 import 'package:planext4u_experience/planext4u_experience.dart';
 import 'package:planext4u_identity/planext4u_identity.dart';
+import 'package:planext4u_identity/firebase_identity.dart';
 import 'package:planext4u_observability/planext4u_observability.dart';
 
 Future<void> main() async {
@@ -38,17 +40,21 @@ Future<void> main() async {
   runApp(
     RoleApplicationRuntime<VendorOperationsController>(
       apiBaseUrl: config.apiBaseUrl,
+      country: config.country,
       applicationRole: AppRole.vendor,
       environmentLabel: config.environmentLabel,
       development: config.environment == AppEnvironment.development,
       developmentProviderToken: 'synthetic-vendor',
       apiDiagnostics: observability.apiDiagnostics,
-      emailProvider: auth == null ? null : _FirebaseEmailProvider(auth),
-      phoneProvider: auth == null ? null : _FirebasePhoneProvider(auth),
+      emailProvider: auth == null ? null : FirebaseEmailProvider(auth),
+      phoneProvider: auth == null ? null : FirebasePhoneProvider(auth),
+      oauthProvider: auth == null ? null : FirebaseOAuthProvider(auth),
       onAuthenticatedSession: push?.start,
       onSessionEnded: push?.end,
-      controllerFactory: (client) =>
-          VendorOperationsController(VendorOperationsApi(client)),
+      controllerFactory: (client) => VendorOperationsController(
+        VendorOperationsApi(client),
+        catalogCurrency: config.country == 'NG' ? 'NGN' : 'INR',
+      ),
       authenticatedBuilder:
           (
             context,
@@ -62,6 +68,9 @@ Future<void> main() async {
             appearancePreferences,
             accountPrivacy,
           ) => VendorApp(
+            privateMediaUploads: PrivateMediaScope.of(context),
+            bankVerificationController: PrivateMediaScope.bankOf(context),
+            onboardingDocuments: PrivateMediaScope.documentsOf(context),
             config: config,
             controller: controller,
             grantedRoles: roles,
@@ -109,6 +118,9 @@ void _installRuntimeErrorBoundary(MobileRuntimeMetrics metrics) {
 class VendorApp extends StatelessWidget {
   const VendorApp({
     required this.config,
+    this.privateMediaUploads,
+    this.bankVerificationController,
+    this.onboardingDocuments,
     this.controller,
     this.grantedRoles = const {AppRole.vendor},
     this.capabilities = const {
@@ -129,6 +141,7 @@ class VendorApp extends StatelessWidget {
     },
     this.locale,
     this.onboardingProvider,
+    this.serviceEvidenceCapture,
     this.identityProfileController,
     this.sessionManagementController,
     this.notificationPreferencesController,
@@ -140,12 +153,16 @@ class VendorApp extends StatelessWidget {
   });
 
   final AppConfig config;
+  final PrivateMediaUploads? privateMediaUploads;
+  final BankVerificationController? bankVerificationController;
+  final OnboardingDocumentStore? onboardingDocuments;
   final VendorOperationsController? controller;
   final Set<AppRole> grantedRoles;
   final Set<RoleCapability> capabilities;
   final Map<String, bool> featureFlags;
   final Locale? locale;
   final VendorOnboardingProvider? onboardingProvider;
+  final VendorServiceEvidenceCapture? serviceEvidenceCapture;
   final IdentityProfileController? identityProfileController;
   final IdentitySessionManagementController? sessionManagementController;
   final NotificationPreferencesController? notificationPreferencesController;
@@ -163,9 +180,13 @@ class VendorApp extends StatelessWidget {
       debugShowCheckedModeBanner: false,
       title: 'Planext4u Vendor',
       locale: locale ?? appearance.locale,
-      theme: Planext4uTheme.light,
-      darkTheme: Planext4uTheme.dark,
+      theme: Planext4uTheme.forRole(AppRole.vendor),
+      darkTheme: Planext4uTheme.forRole(
+        AppRole.vendor,
+        brightness: Brightness.dark,
+      ),
       themeMode: appearance.themeMode,
+      localeListResolutionCallback: appLocaleListResolution,
       supportedLocales: Planext4uLocalizations.supportedLocales,
       localizationsDelegates: Planext4uLocalizations.localizationsDelegates,
       builder: (context, child) => Planext4uAdaptiveAppBuilder(
@@ -186,7 +207,66 @@ class VendorApp extends StatelessWidget {
             : (context, destination) => VendorOperationsView(
                 controller: controller!,
                 destination: destination,
-                onboardingProvider: onboardingProvider,
+                bankVerificationController: bankVerificationController,
+                onboardingProvider:
+                    onboardingProvider ??
+                    (privateMediaUploads == null
+                        ? null
+                        : PrivateVendorOnboardingProvider(
+                            privateMediaUploads!,
+                            ImagePickerPrivateDocumentSource(context),
+                            documents: onboardingDocuments,
+                            bankProvider: bankVerificationController == null
+                                ? null
+                                : () async {
+                                    final account =
+                                        await showOnboardingBankVerification(
+                                          context,
+                                          controller:
+                                              bankVerificationController!,
+                                          holderName:
+                                              controller!
+                                                  .state
+                                                  .application
+                                                  ?.contactName ??
+                                              '',
+                                        );
+                                    if (account == null) {
+                                      throw StateError(
+                                        'Bank verification cancelled.',
+                                      );
+                                    }
+                                    return VendorOnboardingBankAccount(
+                                      reference: account.reference,
+                                      holderName: account.holderName,
+                                      last4: account.last4,
+                                      ifsc: account.ifsc,
+                                    );
+                                  },
+                          )),
+                serviceEvidenceCapture:
+                    serviceEvidenceCapture ??
+                    (privateMediaUploads == null
+                        ? null
+                        : (item) async {
+                            final uploader = ApiVendorServiceEvidenceUploader(
+                              privateMediaUploads!,
+                            );
+                            final resumed = await uploader.resume(item);
+                            if (resumed != null) return resumed;
+                            if (!context.mounted) return null;
+                            final captured = await ImagePickerPrivateDocumentSource(
+                              context,
+                              purpose: PrivateMediaPurpose.serviceCompletion,
+                              explanation:
+                                  'Photograph the completed service with the customer’s consent. Avoid faces and personal documents. The photo is uploaded privately for completion review.',
+                            ).capture('SERVICE_COMPLETION');
+                            if (captured == null) return null;
+                            return uploader.upload(
+                              item: item,
+                              evidence: captured,
+                            );
+                          }),
                 identityProfileController: identityProfileController,
                 sessionManagementController: sessionManagementController,
                 notificationPreferencesController:
@@ -199,116 +279,4 @@ class VendorApp extends StatelessWidget {
       ),
     );
   }
-}
-
-final class _FirebaseEmailProvider
-    implements EmailIdentityProvider, PasswordRecoveryProvider {
-  const _FirebaseEmailProvider(this._auth);
-  final FirebaseAuth _auth;
-  @override
-  Future<ProviderAssertion> authenticate({
-    required String email,
-    required String secret,
-  }) async {
-    final result = await _auth.signInWithEmailAndPassword(
-      email: email.trim(),
-      password: secret,
-    );
-    final token = await result.user?.getIdToken(true);
-    if (token == null || token.length < 8) {
-      throw const FormatException('Firebase token is unavailable.');
-    }
-    return ProviderAssertion(
-      provider: IdentityProviderKind.firebase,
-      token: token,
-    );
-  }
-
-  @override
-  Future<void> requestPasswordReset({required String email}) =>
-      _auth.sendPasswordResetEmail(email: email.trim());
-}
-
-final class _FirebasePhoneProvider implements PhoneOtpProvider {
-  _FirebasePhoneProvider(this._auth);
-
-  final FirebaseAuth _auth;
-  final Map<String, String> _verificationIds = {};
-
-  @override
-  Future<String> requestCode({required String phoneNumber}) async {
-    if (!PhoneOtpPolicy.isValidPhoneNumber(phoneNumber)) {
-      throw const FormatException('The phone number is invalid.');
-    }
-    final result = Completer<String>();
-    await _auth.verifyPhoneNumber(
-      phoneNumber: phoneNumber.trim(),
-      timeout: const Duration(seconds: 60),
-      verificationCompleted: (credential) async {
-        try {
-          final authenticated = await _auth.signInWithCredential(credential);
-          final assertion = await _firebaseAssertion(authenticated.user);
-          final challenge =
-              'automatic-${DateTime.now().microsecondsSinceEpoch}';
-          _verificationIds[challenge] = 'assertion:${assertion.token}';
-          if (!result.isCompleted) result.complete(challenge);
-        } catch (error, stackTrace) {
-          if (!result.isCompleted) result.completeError(error, stackTrace);
-        }
-      },
-      verificationFailed: (error) {
-        if (!result.isCompleted) result.completeError(error);
-      },
-      codeSent: (verificationId, _) {
-        final challenge = 'phone-${DateTime.now().microsecondsSinceEpoch}';
-        _verificationIds[challenge] = verificationId;
-        if (!result.isCompleted) result.complete(challenge);
-      },
-      codeAutoRetrievalTimeout: (_) {
-        if (!result.isCompleted) {
-          result.completeError(
-            TimeoutException('The verification code timed out.'),
-          );
-        }
-      },
-    );
-    return result.future.timeout(const Duration(seconds: 75));
-  }
-
-  @override
-  Future<ProviderAssertion> verifyCode({
-    required String challengeId,
-    required String code,
-  }) async {
-    if (!PhoneOtpPolicy.isValidCode(code)) {
-      throw const FormatException('The verification code is invalid.');
-    }
-    final verification = _verificationIds.remove(challengeId);
-    if (verification == null) {
-      throw const FormatException('The phone verification has expired.');
-    }
-    if (verification.startsWith('assertion:')) {
-      return ProviderAssertion(
-        provider: IdentityProviderKind.firebase,
-        token: verification.substring('assertion:'.length),
-      );
-    }
-    final credential = PhoneAuthProvider.credential(
-      verificationId: verification,
-      smsCode: code.trim(),
-    );
-    final authenticated = await _auth.signInWithCredential(credential);
-    return _firebaseAssertion(authenticated.user);
-  }
-}
-
-Future<ProviderAssertion> _firebaseAssertion(User? user) async {
-  final token = await user?.getIdToken(true);
-  if (token == null || token.length < 8) {
-    throw const FormatException('Firebase token is unavailable.');
-  }
-  return ProviderAssertion(
-    provider: IdentityProviderKind.firebase,
-    token: token,
-  );
 }

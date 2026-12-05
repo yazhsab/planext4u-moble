@@ -66,15 +66,19 @@ class _SupportScreenState extends State<SupportScreen> {
               : selected.subject,
         ),
       ),
-      body: selected == null
-          ? _ticketList(state)
-          : _ticketDetail(state, selected),
-      floatingActionButton: selected == null && !state.busy
-          ? FloatingActionButton.extended(
-              key: const ValueKey('support-create-ticket'),
-              onPressed: _createTicket,
-              icon: const Icon(Icons.add_comment_outlined),
-              label: const Text('New ticket'),
+      body: Planext4uReadingPane(
+        child: selected == null
+            ? _ticketList(state)
+            : _ticketDetail(state, selected),
+      ),
+      bottomNavigationBar: selected == null && !state.busy
+          ? Planext4uActionBar(
+              child: FilledButton.icon(
+                key: const ValueKey('support-create-ticket'),
+                onPressed: _createTicket,
+                icon: const Icon(Icons.add_comment_outlined),
+                label: const Text('New ticket'),
+              ),
             )
           : null,
     );
@@ -109,6 +113,7 @@ class _SupportScreenState extends State<SupportScreen> {
     if (state.tickets.isEmpty) {
       return const Planext4uStatePanel(
         state: Planext4uViewState.empty,
+        emptyIcon: Icons.support_agent_rounded,
         title: 'No support tickets',
         message: 'Create a ticket for account, payment or role-specific help.',
       );
@@ -121,7 +126,7 @@ class _SupportScreenState extends State<SupportScreen> {
           Planext4uSpacing.x4,
           Planext4uSpacing.x3,
           Planext4uSpacing.x4,
-          96,
+          Planext4uSpacing.x4,
         ),
         itemCount: state.tickets.length,
         separatorBuilder: (_, _) => const SizedBox(height: Planext4uSpacing.x2),

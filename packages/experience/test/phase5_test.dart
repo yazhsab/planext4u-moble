@@ -1,11 +1,35 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:planext4u_api_client/planext4u_api_client.dart'
+    show ApiCancellationToken;
 import 'package:planext4u_experience/planext4u_experience.dart';
 
 void main() {
+  testWidgets(
+    'classified discovery exposes its placement inside the classifieds tab',
+    (tester) async {
+      final controller = Phase5Controller(remote: _Phase5FakeRemote());
+      addTearDown(controller.dispose);
+      await tester.pumpWidget(
+        MaterialApp(
+          home: CustomerCommunityHubScreen(
+            controller: controller,
+            initialTab: 2,
+            advertisementBuilder: (_, placement) =>
+                Text('Optional ${placement.wireValue}'),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('Optional CLASSIFIEDS_BANNER'), findsOneWidget);
+      expect(find.text('Safety-scanned bicycle'), findsOneWidget);
+      expect(tester.takeException(), isNull);
+    },
+  );
   group('Phase 5 community and local verticals', () {
     test('decodes every pinned Phase 5 fixture', () {
       final contracts =
@@ -105,8 +129,255 @@ void main() {
       await tester.tap(find.text('Emergency'));
       await tester.pumpAndSettle();
       expect(find.text('Emergency assistance'), findsOneWidget);
+      await tester.drag(
+        find.byKey(const ValueKey('phase5-emergency-tab')),
+        const Offset(0, -250),
+      );
+      await tester.pumpAndSettle();
       expect(find.text('My active requests'), findsOneWidget);
       expect(tester.takeException(), isNull);
+    });
+
+    testWidgets('emergency submits device coordinates only after consent', (
+      tester,
+    ) async {
+      final remote = _Phase5FakeRemote();
+      final platform = _DeviceLocation();
+      final controller = Phase5Controller(remote: remote);
+      await controller.load();
+      await tester.pumpWidget(
+        MaterialApp(
+          home: CustomerCommunityHubScreen(
+            controller: controller,
+            initialTab: 3,
+            locationPlatform: platform,
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(platform.reads, 0);
+      await tester.enterText(
+        find.byKey(const ValueKey('emergency-description')),
+        'Need urgent assistance',
+      );
+      await tester.ensureVisible(
+        find.byKey(const ValueKey('emergency-location-consent')),
+      );
+      await tester.tap(
+        find.byKey(const ValueKey('emergency-location-consent')),
+      );
+      await tester.pumpAndSettle();
+      await tester.ensureVisible(
+        find.byKey(const ValueKey('request-emergency')),
+      );
+      await tester.tap(find.byKey(const ValueKey('request-emergency')));
+      await tester.pumpAndSettle();
+      expect(platform.reads, 1);
+      expect(remote.emergencyCoordinates, [12.9716, 77.5946, 8.0]);
+      await tester.pumpWidget(const SizedBox());
+      controller.dispose();
+    });
+
+    testWidgets(
+      'Tamil emergency controls stay available during a Homes outage at 200% text',
+      (tester) async {
+        tester.view.physicalSize = const Size(320, 680);
+        tester.view.devicePixelRatio = 1;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+        final remote = _Phase5FakeRemote()..homesUnavailable = true;
+        final controller = Phase5Controller(remote: remote);
+        addTearDown(controller.dispose);
+        await controller.load();
+        expect(controller.state.status, Phase5Status.failure);
+        expect(controller.state.emergencyStatus, Phase5Status.ready);
+        await tester.pumpWidget(
+          MaterialApp(
+            locale: const Locale('ta'),
+            localizationsDelegates:
+                Planext4uLocalizations.localizationsDelegates,
+            supportedLocales: Planext4uLocalizations.supportedLocales,
+            builder: (context, child) => MediaQuery(
+              data: MediaQuery.of(
+                context,
+              ).copyWith(textScaler: TextScaler.linear(2)),
+              child: child!,
+            ),
+            home: CustomerCommunityHubScreen(
+              controller: controller,
+              initialTab: 3,
+            ),
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(find.textContaining('112 ஐ அழைக்கவும்'), findsOneWidget);
+        final description = find.byKey(const ValueKey('emergency-description'));
+        await tester.scrollUntilVisible(
+          description,
+          140,
+          scrollable: find
+              .descendant(
+                of: find.byKey(const ValueKey('phase5-emergency-tab')),
+                matching: find.byType(Scrollable),
+              )
+              .first,
+        );
+        await tester.pumpAndSettle();
+        expect(description.hitTestable(), findsOneWidget);
+        expect(tester.takeException(), isNull);
+      },
+    );
+
+    testWidgets(
+      'late GPS cannot leave a revoked consent or a changed account',
+      (tester) async {
+        final first = _Phase5FakeRemote(), second = _Phase5FakeRemote();
+        final owner = Phase5Controller(remote: first);
+        final nextOwner = Phase5Controller(remote: second);
+        addTearDown(owner.dispose);
+        addTearDown(nextOwner.dispose);
+        await owner.load();
+        await nextOwner.load();
+        final platform = _DeviceLocation();
+        Widget screen(Phase5Controller controller) => MaterialApp(
+          home: CustomerCommunityHubScreen(
+            controller: controller,
+            initialTab: 3,
+            locationPlatform: platform,
+          ),
+        );
+        final consent = find.byKey(
+          const ValueKey('emergency-location-consent'),
+        );
+        final send = find.byKey(const ValueKey('request-emergency'));
+        final body = find.byKey(const ValueKey('emergency-description'));
+        Future<Completer<ServiceLocation>> begin({
+          bool consentAlreadyOn = false,
+        }) async {
+          final position = Completer<ServiceLocation>();
+          platform.pending = position;
+          await tester.enterText(body, 'Urgent test assistance');
+          if (!consentAlreadyOn) {
+            await tester.ensureVisible(consent);
+            await tester.pumpAndSettle();
+            await tester.tap(consent);
+          }
+          await tester.pumpAndSettle();
+          await tester.ensureVisible(send);
+          await tester.pumpAndSettle();
+          await tester.tap(send);
+          await tester.pump();
+          return position;
+        }
+
+        await tester.pumpWidget(screen(owner));
+        await tester.pumpAndSettle();
+        final revoked = await begin();
+        await tester.ensureVisible(consent);
+        await tester.pumpAndSettle();
+        await tester.tap(consent);
+        await tester.pumpAndSettle();
+        await tester.tap(consent);
+        await tester.pumpAndSettle();
+        revoked.complete(_DeviceLocation.fix());
+        await tester.pumpAndSettle();
+        expect(first.emergencyCreates, 0);
+
+        final switched = await begin(consentAlreadyOn: true);
+        await tester.pumpWidget(screen(nextOwner));
+        await tester.pumpAndSettle();
+        switched.complete(_DeviceLocation.fix());
+        await tester.pumpAndSettle();
+        expect(first.emergencyCreates, 0);
+        expect(second.emergencyCreates, 0);
+        expect(tester.widget<CheckboxListTile>(consent).value, isFalse);
+        expect(tester.widget<TextField>(body).controller!.text, isEmpty);
+      },
+    );
+
+    test(
+      'an unconfirmed emergency request requires a successful status refresh',
+      () async {
+        final remote = _Phase5FakeRemote()..submitEmergencyUnavailable = true;
+        final controller = Phase5Controller(remote: remote);
+        addTearDown(controller.dispose);
+        Future<bool> send() => controller.createEmergency(
+          category: 'MEDICAL',
+          description: 'Need urgent assistance nearby',
+          latitude: 12.9716,
+          longitude: 77.5946,
+          accuracyM: 8,
+          capturedAt: _now,
+        );
+        expect(
+          isEmergencyDescriptionValid(List.filled(670, 'அ').join()),
+          isFalse,
+        );
+        expect(await send(), isFalse);
+        expect(remote.emergencyCreates, 1);
+        expect(
+          controller.state.emergencyNotice,
+          EmergencyRequestNotice.requestUnconfirmed,
+        );
+        remote.emergenciesUnavailable = true;
+        await controller.loadEmergencies();
+        expect(await send(), isFalse);
+        expect(remote.emergencyCreates, 1);
+        remote.emergenciesUnavailable = false;
+        remote.submitEmergencyUnavailable = false;
+        await controller.loadEmergencies();
+        expect(await send(), isTrue);
+        expect(remote.emergencyCreates, 2);
+        expect(remote.emergencyCapture, _now);
+        expect(controller.state.emergencyNotice, EmergencyRequestNotice.sent);
+        expect(controller.state.emergencies, hasLength(1));
+      },
+    );
+
+    testWidgets('home form submits entered property facts without defaults', (
+      tester,
+    ) async {
+      final remote = _Phase5FakeRemote();
+      final controller = Phase5Controller(remote: remote);
+      await tester.pumpWidget(
+        MaterialApp(home: HomeListingForm(controller: controller)),
+      );
+      tester.view.physicalSize = const Size(1000, 2400);
+      tester.view.devicePixelRatio = 1;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      await tester.pumpAndSettle();
+      final fields = find.byType(TextField);
+      await tester.enterText(
+        find.byKey(const ValueKey('home-title')),
+        'Bengaluru family home',
+      );
+      await tester.enterText(fields.at(1), 'Indiranagar');
+      await tester.enterText(fields.at(2), '45000');
+      await tester.enterText(find.byKey(const ValueKey('home-area')), '1450');
+      await tester.enterText(find.byKey(const ValueKey('home-bedrooms')), '3');
+      await tester.enterText(
+        find.byKey(const ValueKey('home-latitude')),
+        '12.9716',
+      );
+      await tester.enterText(
+        find.byKey(const ValueKey('home-longitude')),
+        '77.5946',
+      );
+      await tester.enterText(
+        find.byKey(const ValueKey('home-amenities')),
+        'lift, garden',
+      );
+      await tester.ensureVisible(find.byKey(const ValueKey('submit-home')));
+      await tester.tap(find.byKey(const ValueKey('submit-home')));
+      await tester.pumpAndSettle();
+      expect(remote.homeInput, containsPair('latitude', 12.9716));
+      expect(remote.homeInput, containsPair('longitude', 77.5946));
+      expect(remote.homeInput, containsPair('area_sq_ft', 1450));
+      expect(remote.homeInput, containsPair('bedrooms', 3));
+      expect(remote.homeInput?['amenities'], ['lift', 'garden']);
+      await tester.pumpWidget(const SizedBox());
+      controller.dispose();
     });
 
     test('parses Phase 5 community deep links', () {
@@ -152,9 +423,16 @@ Directory _workspaceRoot() {
 
 final class _Phase5FakeRemote implements Phase5Remote {
   String? presence;
+  List<double>? emergencyCoordinates;
+  Map<String, Object?>? homeInput;
   bool publishedHome = false;
   bool repostedClassified = false;
 
+  bool homesUnavailable = false,
+      emergenciesUnavailable = false,
+      submitEmergencyUnavailable = false;
+  int emergencyCreates = 0;
+  DateTime? emergencyCapture;
   @override
   Future<List<SocialEphemeral>> ephemeral() async => const [];
   @override
@@ -170,7 +448,15 @@ final class _Phase5FakeRemote implements Phase5Remote {
     String kind,
     String mediaJobId,
     String caption,
-  ) async => _story;
+  ) async => SocialEphemeral(
+    id: 'pending-story',
+    kind: kind,
+    caption: caption,
+    status: 'PENDING_REVIEW',
+    highlighted: false,
+    expiresAt: _now.add(const Duration(days: 1)),
+    allowedActions: const {},
+  );
   @override
   Future<SocialEphemeral> setHighlight(String id, bool active) async => _story;
   @override
@@ -238,10 +524,17 @@ final class _Phase5FakeRemote implements Phase5Remote {
     String locality = '',
     String propertyType = '',
     String purpose = '',
-  }) async => [_home];
+  }) async {
+    if (homesUnavailable) throw StateError('Synthetic Homes outage');
+    return [_home];
+  }
+
   @override
-  Future<HomeListing> createHome(Map<String, Object?> input) async =>
-      _ownerHome;
+  Future<HomeListing> createHome(Map<String, Object?> input) async {
+    homeInput = input;
+    return _ownerHome;
+  }
+
   @override
   Future<HomeListing> publishHome(HomeListing listing) async {
     publishedHome = true;
@@ -265,8 +558,11 @@ final class _Phase5FakeRemote implements Phase5Remote {
     Map<String, Object?> input,
   ) async => _ownerClassified;
   @override
-  Future<ClassifiedListing> revealContact(String id, String channel) async =>
-      _classified;
+  Future<ClassifiedContactDisclosure> revealContact(
+    String id,
+    String channel,
+  ) async =>
+      ClassifiedContactDisclosure(listingId: id, contact: "919876543210");
   @override
   Future<ClassifiedListing> reportClassified(String id, String reason) async =>
       _classified;
@@ -280,7 +576,13 @@ final class _Phase5FakeRemote implements Phase5Remote {
   Future<ClassifiedListing> upgradeClassified(String id, String plan) async =>
       _ownerClassified;
   @override
-  Future<List<EmergencyAssistance>> emergencies() async => [_emergency];
+  Future<List<EmergencyAssistance>> emergencies() async {
+    if (emergenciesUnavailable) {
+      throw StateError('Synthetic emergency read outage');
+    }
+    return [_emergency];
+  }
+
   @override
   Future<EmergencyAssistance> createEmergency({
     required String category,
@@ -289,7 +591,15 @@ final class _Phase5FakeRemote implements Phase5Remote {
     required double latitude,
     required double longitude,
     required double accuracyM,
-  }) async => _emergency;
+    required DateTime capturedAt,
+  }) async {
+    emergencyCreates++;
+    emergencyCapture = capturedAt;
+    if (submitEmergencyUnavailable) throw StateError('Synthetic lost reply');
+    emergencyCoordinates = [latitude, longitude, accuracyM];
+    return _emergency;
+  }
+
   @override
   Future<EmergencyAssistance> updateEmergencyLocation(
     String id, {
@@ -299,17 +609,24 @@ final class _Phase5FakeRemote implements Phase5Remote {
     double? accuracyM,
   }) async => _emergency;
   @override
-  Future<List<EmergencyMessage>> emergencyMessages(String id) async => const [];
+  Future<List<EmergencyMessage>> emergencyMessages(
+    String id, {
+    ApiCancellationToken? cancellationToken,
+  }) async => const [];
   @override
-  Future<EmergencyMessage> sendEmergencyMessage(String id, String body) async =>
-      EmergencyMessage(
-        id: 'emergency-message-001',
-        requestId: id,
-        senderId: 'customer-001',
-        body: body,
-        status: 'DELIVERED',
-        createdAt: _now,
-      );
+  Future<EmergencyMessage> sendEmergencyMessage(
+    String id,
+    String body, {
+    required String idempotencyKey,
+    ApiCancellationToken? cancellationToken,
+  }) async => EmergencyMessage(
+    id: 'emergency-message-001',
+    requestId: id,
+    senderId: 'customer-001',
+    body: body,
+    status: 'DELIVERED',
+    createdAt: _now,
+  );
   @override
   Future<AccountDataExport> exportAccountData() async => AccountDataExport(
     generatedAt: _now,
@@ -437,3 +754,34 @@ final _emergency = EmergencyAssistance(
   slaDeadline: _now.add(const Duration(minutes: 5)),
   allowedActions: const {'UPDATE_LOCATION', 'REVOKE_LOCATION'},
 );
+
+final class _DeviceLocation implements DeviceLocationPlatform {
+  int reads = 0;
+  Completer<ServiceLocation>? pending;
+  @override
+  Future<bool> serviceEnabled() async => true;
+  @override
+  Future<LocationPermissionState> checkPermission() async =>
+      LocationPermissionState.granted;
+  @override
+  Future<LocationPermissionState> requestPermission() async =>
+      LocationPermissionState.granted;
+  @override
+  Future<ServiceLocation> currentLocation() async {
+    reads++;
+    return pending?.future ?? fix();
+  }
+
+  static ServiceLocation fix() => ServiceLocation(
+    latitude: 12.9716,
+    longitude: 77.5946,
+    accuracyMetres: 8,
+    capturedAt: DateTime.now().toUtc(),
+    label: 'Device',
+  );
+
+  @override
+  Future<bool> openAppSettings() async => true;
+  @override
+  Future<bool> openLocationSettings() async => true;
+}

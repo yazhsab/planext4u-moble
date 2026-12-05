@@ -48,6 +48,12 @@ jobs:
       RELEASE_BUILD_NUMBER: ${{ inputs.build_number }}
       RELEASE_API_BASE_URL: ${{ vars.MOBILE_API_BASE_URL }}
       MOBILE_SIGNING_ROTATION_APPROVED: ${{ vars.MOBILE_SIGNING_ROTATION_APPROVED }}
+      # Public identifiers and their independent approvals come only from the
+      # protected per-role environment, never workflow-dispatch text/defaults.
+      P4U_ADMOB_ANDROID_APP_ID: ${{ vars.P4U_ADMOB_ANDROID_APP_ID }}
+      P4U_ADMOB_ANDROID_APPROVED_APP_ID: ${{ vars.P4U_ADMOB_ANDROID_APPROVED_APP_ID }}
+      P4U_ADMOB_IOS_APP_ID: ${{ vars.P4U_ADMOB_IOS_APP_ID }}
+      P4U_ADMOB_IOS_APPROVED_APP_ID: ${{ vars.P4U_ADMOB_IOS_APPROVED_APP_ID }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -83,6 +89,11 @@ jobs:
         run: |
           set -euo pipefail
           dart run tool/validate_release_inputs.dart
+      - name: Prepare approved customer advertising identifiers
+        if: inputs.app == 'customer'
+        run: |
+          set -euo pipefail
+          dart run tool/prepare_admob_release.dart
       - name: Install protected signing and provider configuration
         env:
           RELEASE_APP: ${{ inputs.app }}
@@ -175,7 +186,17 @@ jobs:
             --dart-define="API_BASE_URL=$RELEASE_API_BASE_URL" \
             --export-options-plist="$IOS_EXPORT_OPTIONS_PATH"
           test -s build/app/outputs/bundle/productionRelease/app-production-release.aab
-          find build/ios/ipa -name '*.ipa' -type f -size +0 | grep -q .
+          shopt -s nullglob
+          ipas=(build/ios/ipa/*.ipa)
+          if [[ ${#ipas[@]} -ne 1 || ! -s "${ipas[0]}" ]]; then
+            echo "Expected exactly one exported iOS candidate." >&2
+            exit 1
+          fi
+          if ! unzip -p "${ipas[0]}" 'Payload/*.app/GoogleService-Info.plist' |
+              cmp -s ios/Runner/GoogleService-Info.plist -; then
+            echo "Exported iOS candidate is missing its protected Firebase configuration." >&2
+            exit 1
+          fi
       - name: Upload immutable release candidate
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
@@ -211,5 +232,8 @@ jobs:
             customer|vendor|rider)
               rm -f "apps/$RELEASE_APP/android/app/src/production/google-services.json"
               rm -f "apps/$RELEASE_APP/ios/Runner/GoogleService-Info.plist"
+              if [[ "$RELEASE_APP" == customer ]]; then
+                rm -f "apps/customer/ios/Flutter/AdMob-Protected.xcconfig"
+              fi
               ;;
           esac

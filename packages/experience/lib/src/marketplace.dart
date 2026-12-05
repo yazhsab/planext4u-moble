@@ -1,6 +1,9 @@
+import 'dart:async';
+
 import 'package:flutter/foundation.dart';
 
 import 'catalog.dart';
+import 'catalog_location.dart';
 
 enum MarketplaceStatus { idle, loading, ready, empty, failure }
 
@@ -33,63 +36,102 @@ final class MarketplaceState {
 }
 
 final class MarketplaceController extends ChangeNotifier {
-  MarketplaceController({required CatalogRemote remote}) : _remote = remote;
+  MarketplaceController({required CatalogRemote remote, this.locations})
+    : _remote = remote {
+    _locationRevision = locations?.scope.revision ?? 0;
+    locations?.addListener(_locationChanged);
+  }
 
   final CatalogRemote _remote;
+  final CatalogLocationController? locations;
+  int get locationRevision => locations?.scope.revision ?? 0;
+  int _locationRevision = 0;
+  int _browseEpoch = 0;
+  int _itemEpoch = 0;
+  int _suggestionEpoch = 0;
+  bool _disposed = false;
   MarketplaceState _state = const MarketplaceState(
     status: MarketplaceStatus.idle,
   );
   MarketplaceState get state => _state;
   final List<String> _recentQueries = [];
-  int _suggestionEpoch = 0;
   List<String> get recentQueries => List.unmodifiable(_recentQueries);
 
+  void _locationChanged() {
+    if (_disposed || _locationRevision == locationRevision) return;
+    _locationRevision = locationRevision;
+    ++_browseEpoch;
+    ++_itemEpoch;
+    ++_suggestionEpoch;
+    _set(
+      MarketplaceState(
+        status: MarketplaceStatus.loading,
+        query: _state.query,
+        categories: _state.categories,
+        selectedCategoryId: _state.selectedCategoryId,
+      ),
+    );
+    unawaited(discover(_state.query));
+  }
+
+  Future<bool> _prepare() async =>
+      !_disposed && (locations == null || await locations!.ensureLoaded());
+  bool _current(int revision) => !_disposed && revision == locationRevision;
+
   Future<void> discover([String query = '']) async {
+    if (_disposed) return;
+    final epoch = ++_browseEpoch;
+    ++_itemEpoch;
+    ++_suggestionEpoch;
     final normalized = query.trim();
+    final categoryId = _state.selectedCategoryId;
     _set(
       MarketplaceState(
         status: MarketplaceStatus.loading,
         query: normalized,
-        results: _state.results,
         categories: _state.categories,
-        selectedCategoryId: _state.selectedCategoryId,
-        selectedItem: _state.selectedItem,
-        nextCursor: _state.nextCursor,
-        hasMore: _state.hasMore,
+        selectedCategoryId: categoryId,
       ),
     );
     try {
+      if (!await _prepare()) {
+        throw StateError('Saved locations are unavailable.');
+      }
+      if (_disposed || epoch != _browseEpoch) return;
+      final revision = locationRevision;
       final values = await Future.wait<Object>([
-        if (_state.categories.isEmpty)
-          _remote.categories()
-        else
-          Future<CatalogPage<CatalogCategory>>.value(
-            CatalogPage(
-              items: _state.categories,
-              hasMore: false,
-              projectionStatus: ProjectionStatus.fresh,
-              generatedAt: DateTime.now().toUtc(),
-            ),
-          ),
-        normalized.isEmpty
-            ? _remote.items(categoryId: _state.selectedCategoryId)
-            : _remote.search(
-                query: normalized,
-                categoryId: _state.selectedCategoryId,
+        _state.categories.isEmpty
+            ? _remote.categories()
+            : Future.value(
+                CatalogPage(
+                  items: _state.categories,
+                  hasMore: false,
+                  projectionStatus: ProjectionStatus.fresh,
+                  generatedAt: DateTime.now().toUtc(),
+                ),
               ),
+        normalized.isEmpty
+            ? _remote.items(categoryId: categoryId)
+            : _remote.search(query: normalized, categoryId: categoryId),
       ]);
+      if (!_current(revision) || epoch != _browseEpoch) return;
       final categories = values[0] as CatalogPage<CatalogCategory>;
       final page = values[1] as CatalogPage<CatalogItem>;
+      if (page.discoveryLocationRequired &&
+          locations?.scope.requiresLocation == false) {
+        locations!.observeRequired();
+        return;
+      }
       _set(
         MarketplaceState(
           status: page.items.isEmpty
               ? MarketplaceStatus.empty
               : MarketplaceStatus.ready,
           query: normalized,
-          results: page.items,
           categories: categories.items,
-          selectedCategoryId: _state.selectedCategoryId,
+          results: page.items,
           selectedItem: _state.selectedItem,
+          selectedCategoryId: categoryId,
           nextCursor: page.nextCursor,
           hasMore: page.hasMore,
         ),
@@ -100,213 +142,191 @@ final class MarketplaceController extends ChangeNotifier {
         if (_recentQueries.length > 5) _recentQueries.removeLast();
       }
     } catch (_) {
-      _set(
-        MarketplaceState(
-          status: MarketplaceStatus.failure,
-          query: normalized,
-          results: _state.results,
-          categories: _state.categories,
-          selectedCategoryId: _state.selectedCategoryId,
-          selectedItem: _state.selectedItem,
-          nextCursor: _state.nextCursor,
-          hasMore: _state.hasMore,
-        ),
-      );
+      if (!_disposed && epoch == _browseEpoch) {
+        _set(
+          MarketplaceState(
+            status: MarketplaceStatus.failure,
+            query: normalized,
+            categories: _state.categories,
+            selectedCategoryId: categoryId,
+          ),
+        );
+      }
     }
   }
 
+  MarketplaceState _retaining({
+    MarketplaceStatus? status,
+    List<CatalogItem>? results,
+    CatalogItem? item,
+    bool clearItem = false,
+    String? cursor,
+    bool? hasMore,
+    bool loadingMore = false,
+    List<DiscoverySuggestion> suggestions = const [],
+    bool suggesting = false,
+  }) => MarketplaceState(
+    status: status ?? _state.status,
+    query: _state.query,
+    categories: _state.categories,
+    selectedCategoryId: _state.selectedCategoryId,
+    results: results ?? _state.results,
+    selectedItem: clearItem ? null : item ?? _state.selectedItem,
+    nextCursor: cursor ?? _state.nextCursor,
+    hasMore: hasMore ?? _state.hasMore,
+    loadingMore: loadingMore,
+    suggestions: suggestions,
+    suggesting: suggesting,
+  );
+
   Future<void> suggest(String query) async {
     final remote = _remote;
-    if (remote is! DiscoverySuggestionRemote) return;
-    final suggestionRemote = remote as DiscoverySuggestionRemote;
+    if (_disposed || remote is! DiscoverySuggestionRemote) return;
     final epoch = ++_suggestionEpoch;
-    _set(
-      MarketplaceState(
-        status: _state.status,
-        query: _state.query,
-        results: _state.results,
-        categories: _state.categories,
-        selectedCategoryId: _state.selectedCategoryId,
-        selectedItem: _state.selectedItem,
-        nextCursor: _state.nextCursor,
-        hasMore: _state.hasMore,
-        loadingMore: _state.loadingMore,
-        suggestions: _state.suggestions,
-        suggesting: true,
-      ),
-    );
+    _set(_retaining(suggesting: true));
     try {
-      final values = await suggestionRemote.suggestions(query.trim());
-      if (epoch != _suggestionEpoch) return;
-      _set(
-        MarketplaceState(
-          status: _state.status,
-          query: _state.query,
-          results: _state.results,
-          categories: _state.categories,
-          selectedCategoryId: _state.selectedCategoryId,
-          selectedItem: _state.selectedItem,
-          nextCursor: _state.nextCursor,
-          hasMore: _state.hasMore,
-          loadingMore: _state.loadingMore,
-          suggestions: values,
-        ),
+      if (!await _prepare()) {
+        throw StateError('Saved locations are unavailable.');
+      }
+      if (_disposed || epoch != _suggestionEpoch) return;
+      final revision = locationRevision;
+      final values = await (remote as DiscoverySuggestionRemote).suggestions(
+        query.trim(),
       );
+      if (!_current(revision) || epoch != _suggestionEpoch) return;
+      _set(_retaining(suggestions: values));
     } catch (_) {
-      if (epoch != _suggestionEpoch) return;
-      _set(
-        MarketplaceState(
-          status: _state.status,
-          query: _state.query,
-          results: _state.results,
-          categories: _state.categories,
-          selectedCategoryId: _state.selectedCategoryId,
-          selectedItem: _state.selectedItem,
-          nextCursor: _state.nextCursor,
-          hasMore: _state.hasMore,
-          loadingMore: _state.loadingMore,
-        ),
-      );
+      if (!_disposed && epoch == _suggestionEpoch) _set(_retaining());
     }
   }
 
   void clearRecentQueries() {
+    if (_disposed) return;
     _recentQueries.clear();
     notifyListeners();
   }
 
-  Future<void> selectCategory(String? categoryId) async {
+  Future<void> selectCategory(String? categoryId, {String? query}) async {
+    if (_disposed) return;
     _set(
       MarketplaceState(
         status: _state.status,
         query: _state.query,
-        results: _state.results,
         categories: _state.categories,
         selectedCategoryId: categoryId,
-        selectedItem: _state.selectedItem,
-        nextCursor: _state.nextCursor,
-        hasMore: _state.hasMore,
       ),
     );
-    await discover(_state.query);
+    await discover(query ?? _state.query);
   }
 
   Future<void> openItem(String id) async {
-    _set(
-      MarketplaceState(
-        status: MarketplaceStatus.loading,
-        query: _state.query,
-        results: _state.results,
-        categories: _state.categories,
-        selectedCategoryId: _state.selectedCategoryId,
-        nextCursor: _state.nextCursor,
-        hasMore: _state.hasMore,
-      ),
-    );
+    if (_disposed) return;
+    final epoch = ++_itemEpoch;
+    _set(_retaining(status: MarketplaceStatus.loading, clearItem: true));
     try {
-      _set(
-        MarketplaceState(
-          status: MarketplaceStatus.ready,
-          query: _state.query,
-          results: _state.results,
-          categories: _state.categories,
-          selectedCategoryId: _state.selectedCategoryId,
-          selectedItem: await _remote.item(id),
-          nextCursor: _state.nextCursor,
-          hasMore: _state.hasMore,
-        ),
-      );
+      if (!await _prepare()) {
+        throw StateError('Saved locations are unavailable.');
+      }
+      if (_disposed || epoch != _itemEpoch) return;
+      final revision = locationRevision;
+      final item = await _remote.item(id);
+      if (!_current(revision) || epoch != _itemEpoch) return;
+      if (item.id != id) {
+        throw const FormatException('The requested item changed.');
+      }
+      _set(_retaining(status: MarketplaceStatus.ready, item: item));
     } catch (_) {
-      _set(
-        MarketplaceState(
-          status: MarketplaceStatus.failure,
-          query: _state.query,
-          results: _state.results,
-          categories: _state.categories,
-          selectedCategoryId: _state.selectedCategoryId,
-          nextCursor: _state.nextCursor,
-          hasMore: _state.hasMore,
-        ),
-      );
+      if (!_disposed && epoch == _itemEpoch) {
+        _set(_retaining(status: MarketplaceStatus.failure, clearItem: true));
+      }
     }
   }
 
-  Future<void> askQuestion(String itemId, String question) async {
+  Future<void> askQuestion(
+    String itemId,
+    String question, {
+    int? expectedLocationRevision,
+  }) async {
     final remote = _remote;
     if (remote is! CatalogQuestionRemote) {
       throw UnsupportedError('Customer questions are unavailable.');
+    }
+    final revision = locationRevision;
+    if (!_current(revision) ||
+        locations?.scope.blocked == true ||
+        expectedLocationRevision != null &&
+            expectedLocationRevision != revision ||
+        locations != null && _state.selectedItem?.id != itemId) {
+      throw StateError('The selected product location changed.');
     }
     await (remote as CatalogQuestionRemote).askQuestion(
       itemId: itemId,
       question: question.trim(),
     );
-    await openItem(itemId);
+    if (_current(revision) &&
+        (locations == null || _state.selectedItem?.id == itemId)) {
+      await openItem(itemId);
+    }
   }
 
   Future<void> loadMore() async {
-    if (!_state.hasMore || _state.nextCursor == null || _state.loadingMore) {
+    if (_disposed ||
+        !_state.hasMore ||
+        _state.nextCursor == null ||
+        _state.loadingMore) {
       return;
     }
-    _set(
-      MarketplaceState(
-        status: _state.status,
-        query: _state.query,
-        results: _state.results,
-        categories: _state.categories,
-        selectedCategoryId: _state.selectedCategoryId,
-        selectedItem: _state.selectedItem,
-        nextCursor: _state.nextCursor,
-        hasMore: _state.hasMore,
-        loadingMore: true,
-      ),
-    );
+    final epoch = _browseEpoch;
+    final revision = locationRevision;
+    final query = _state.query;
+    final category = _state.selectedCategoryId;
+    final cursor = _state.nextCursor;
+    _set(_retaining(loadingMore: true));
     try {
-      final page = _state.query.isEmpty
-          ? await _remote.items(
-              categoryId: _state.selectedCategoryId,
-              cursor: _state.nextCursor,
-            )
+      final page = query.isEmpty
+          ? await _remote.items(categoryId: category, cursor: cursor)
           : await _remote.search(
-              query: _state.query,
-              categoryId: _state.selectedCategoryId,
-              cursor: _state.nextCursor,
+              query: query,
+              categoryId: category,
+              cursor: cursor,
             );
+      if (!_current(revision) || epoch != _browseEpoch) return;
+      if (page.discoveryLocationRequired &&
+          locations?.scope.requiresLocation == false) {
+        locations!.observeRequired();
+        return;
+      }
       final merged = <String, CatalogItem>{
-        for (final value in _state.results) value.id: value,
-        for (final value in page.items) value.id: value,
+        for (final v in _state.results) v.id: v,
+        for (final v in page.items) v.id: v,
       }.values.toList(growable: false);
       _set(
-        MarketplaceState(
+        _retaining(
           status: merged.isEmpty
               ? MarketplaceStatus.empty
               : MarketplaceStatus.ready,
-          query: _state.query,
           results: merged,
-          categories: _state.categories,
-          selectedCategoryId: _state.selectedCategoryId,
-          selectedItem: _state.selectedItem,
-          nextCursor: page.nextCursor,
+          cursor: page.nextCursor,
           hasMore: page.hasMore,
         ),
       );
     } catch (_) {
-      _set(
-        MarketplaceState(
-          status: MarketplaceStatus.failure,
-          query: _state.query,
-          results: _state.results,
-          categories: _state.categories,
-          selectedCategoryId: _state.selectedCategoryId,
-          selectedItem: _state.selectedItem,
-          nextCursor: _state.nextCursor,
-          hasMore: _state.hasMore,
-        ),
-      );
+      if (_current(revision) && epoch == _browseEpoch) {
+        _set(_retaining(status: MarketplaceStatus.failure));
+      }
     }
   }
 
   void _set(MarketplaceState value) {
+    if (_disposed) return;
     _state = value;
     notifyListeners();
+  }
+
+  @override
+  void dispose() {
+    _disposed = true;
+    locations?.removeListener(_locationChanged);
+    super.dispose();
   }
 }

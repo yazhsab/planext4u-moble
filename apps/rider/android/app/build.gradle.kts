@@ -1,7 +1,11 @@
+import com.google.gms.googleservices.GoogleServicesPlugin.MissingGoogleServicesStrategy
+import com.google.gms.googleservices.GoogleServicesTask
+
 plugins {
     id("com.android.application")
     id("kotlin-android")
     id("dev.flutter.flutter-gradle-plugin")
+    id("com.google.gms.google-services") apply false
 }
 
 val protectedFirebaseConfigPresent =
@@ -11,6 +15,15 @@ val protectedFirebaseConfigPresent =
         }
 if (protectedFirebaseConfigPresent) {
     apply(plugin = "com.google.gms.google-services")
+    // The local synthetic sign-in can run without a Firebase project.
+    androidComponents.onVariants(
+        androidComponents.selector().withFlavor("environment" to "development")
+    ) { variant ->
+        val taskVariant = variant.name.replaceFirstChar { it.uppercaseChar() }
+        tasks.named<GoogleServicesTask>("process${taskVariant}GoogleServices") {
+            missingGoogleServicesStrategy.set(MissingGoogleServicesStrategy.IGNORE)
+        }
+    }
 }
 
 val releaseKeystorePath = providers.environmentVariable("ANDROID_KEYSTORE_PATH").orNull
@@ -26,7 +39,7 @@ val protectedAndroidSigningPresent = listOf(
 
 android {
     namespace = "net.planext4u.rider"
-    compileSdk = 37
+    compileSdk = flutter.compileSdkVersion
     ndkVersion = flutter.ndkVersion
 
     compileOptions {
@@ -97,9 +110,12 @@ android {
 }
 
 gradle.taskGraph.whenReady {
+    // Flutter can add production compilation prerequisites to other flavors.
+    // Require protected signing whenever a production distribution is produced.
+    val productionDistributionTask =
+        Regex("(?i)^(assemble|bundle|package|sign|install|publish)productionrelease.*")
     val productionReleaseRequested = allTasks.any {
-        it.name.contains("production", ignoreCase = true) &&
-            it.name.contains("release", ignoreCase = true)
+        it.project == project && productionDistributionTask.matches(it.name)
     }
     if (productionReleaseRequested && !protectedAndroidSigningPresent) {
         throw GradleException(

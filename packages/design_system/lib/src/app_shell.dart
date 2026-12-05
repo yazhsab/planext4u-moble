@@ -20,8 +20,8 @@ class Planext4uFoundationApp extends StatelessWidget {
     return MaterialApp(
       debugShowCheckedModeBanner: false,
       title: 'Planext4u ${role.label}',
-      theme: Planext4uTheme.light,
-      darkTheme: Planext4uTheme.dark,
+      theme: Planext4uTheme.forRole(role),
+      darkTheme: Planext4uTheme.forRole(role, brightness: Brightness.dark),
       themeMode: ThemeMode.system,
       home: _FoundationScreen(role: role, environmentLabel: environmentLabel),
     );

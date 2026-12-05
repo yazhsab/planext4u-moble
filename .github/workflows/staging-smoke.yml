@@ -25,6 +25,10 @@ jobs:
           channel: stable
           cache: true
       - name: Run customer, vendor and rider staging readiness
-        run: >-
-          dart run tool/staging_smoke.dart
-          --base-url=https://staging-api.planext4u.net
+        env:
+          STAGING_API_BASE_URL: ${{ vars.STAGING_API_BASE_URL }}
+          STAGING_FIREBASE_API_KEY: ${{ vars.STAGING_FIREBASE_API_KEY }}
+          STAGING_CUSTOMER_FIREBASE_REFRESH_TOKEN: ${{ secrets.STAGING_CUSTOMER_FIREBASE_REFRESH_TOKEN }}
+          STAGING_VENDOR_FIREBASE_REFRESH_TOKEN: ${{ secrets.STAGING_VENDOR_FIREBASE_REFRESH_TOKEN }}
+          STAGING_RIDER_FIREBASE_REFRESH_TOKEN: ${{ secrets.STAGING_RIDER_FIREBASE_REFRESH_TOKEN }}
+        run: dart run tool/staging_smoke.dart "--base-url=$STAGING_API_BASE_URL"

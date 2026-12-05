@@ -1,11 +1,53 @@
+import 'dart:convert';
 import 'dart:io';
 
 void main() {
+  if (!File('tool/validate_toolchain.dart').existsSync() ||
+      !File(
+        'pubspec.yaml',
+      ).readAsStringSync().contains('- dart tool/validate_toolchain.dart')) {
+    stderr.writeln(
+      'Workspace verification must enforce the pinned Flutter/Dart toolchain.',
+    );
+    exitCode = 1;
+    return;
+  }
   final failures = <String>[];
+  // The customer-only current Ads SDK requires API37/AGP9; other apps keep
+  // their previously validated toolchain. Never silently widen all roles.
+  for (final app in ['customer', 'vendor', 'rider']) {
+    final settings = _read('apps/$app/android/settings.gradle.kts');
+    final wrapper = _read(
+      'apps/$app/android/gradle/wrapper/gradle-wrapper.properties',
+    );
+    _expect(
+      failures,
+      settings,
+      app == 'customer' ? 'version "9.1.1"' : 'version "8.11.1"',
+      '$app AGP exact compatibility pin',
+    );
+    _expect(
+      failures,
+      wrapper,
+      app == 'customer' ? 'gradle-9.3.1-all.zip' : 'gradle-8.14-all.zip',
+      '$app Gradle exact compatibility pin',
+    );
+  }
   final mobile = _read('.github/workflows/mobile-ci.yml');
   final smoke = _read('.github/workflows/staging-smoke.yml');
   final security = _read('.github/workflows/mobile-security.yml');
   final release = _read('.github/workflows/mobile-release.yml');
+  final version =
+      (jsonDecode(_read('.fvmrc')) as Map<String, Object?>)['flutter'];
+  for (final workflow in [mobile, security, release]) {
+    _expect(failures, workflow, 'FLUTTER_VERSION: $version', 'Flutter SDK pin');
+  }
+  _expect(
+    failures,
+    smoke,
+    'flutter-version: $version',
+    'staging Flutter SDK pin',
+  );
   final integration = _read(
     'apps/customer/integration_test/customer_vertical_slice_test.dart',
   );
@@ -42,7 +84,11 @@ void main() {
     'environment: staging',
     'customer, vendor and rider staging readiness',
     'tool/staging_smoke.dart',
-    'https://staging-api.planext4u.net',
+    'vars.STAGING_API_BASE_URL',
+    'vars.STAGING_FIREBASE_API_KEY',
+    'secrets.STAGING_CUSTOMER_FIREBASE_REFRESH_TOKEN',
+    'secrets.STAGING_VENDOR_FIREBASE_REFRESH_TOKEN',
+    'secrets.STAGING_RIDER_FIREBASE_REFRESH_TOKEN',
   ]) {
     _expect(failures, smoke, required, 'staging smoke');
   }
@@ -56,6 +102,12 @@ void main() {
   }
   for (final required in [
     'environment: production',
+    'dart run tool/prepare_admob_release.dart',
+    'P4U_ADMOB_ANDROID_APP_ID',
+    'P4U_ADMOB_ANDROID_APPROVED_APP_ID',
+    'P4U_ADMOB_IOS_APP_ID',
+    'P4U_ADMOB_IOS_APPROVED_APP_ID',
+    'AdMob-Protected.xcconfig',
     'flutter build appbundle',
     'flutter build ipa',
     'actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a',
@@ -68,7 +120,7 @@ void main() {
     "role: 'customer'",
     "role: 'vendor'",
     "role: 'rider'",
-    '/v1/vendor/work',
+    '/v1/vendor/queue',
     '/v1/rider/offers',
   ]) {
     _expect(
@@ -123,8 +175,8 @@ void main() {
   for (final required in [
     'MOB-E2E-007',
     'atomic_accept_conflict',
-    'pickup_offline',
-    'ordered_recovery',
+    'pickup_response_lost',
+    'pickup_original_request_replayed',
     'pod_photo_otp',
     'chat_redaction',
     'rider-commission-v1',

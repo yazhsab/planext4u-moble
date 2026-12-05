@@ -1,5 +1,10 @@
+import 'dart:async';
+
 import 'package:flutter/foundation.dart';
 import 'package:planext4u_api_client/planext4u_api_client.dart';
+
+import 'catalog_location.dart';
+import 'saved_discovery_location.dart';
 
 enum ProjectionStatus { fresh, stale, degraded }
 
@@ -362,6 +367,7 @@ final class CatalogPage<T> {
     required this.projectionStatus,
     required this.generatedAt,
     this.nextCursor,
+    this.discoveryLocationRequired = false,
   });
 
   final List<T> items;
@@ -369,6 +375,7 @@ final class CatalogPage<T> {
   final bool hasMore;
   final ProjectionStatus projectionStatus;
   final DateTime generatedAt;
+  final bool discoveryLocationRequired;
 }
 
 final class CatalogServiceTrustSummary {
@@ -499,6 +506,7 @@ final class CustomerHomeProjection {
     this.leaderboard = const [],
     this.helpShortcuts = const [],
     this.serviceCollections = const {},
+    this.discoveryLocationRequired = false,
     required this.projectionStatus,
     required this.generatedAt,
   });
@@ -528,6 +536,8 @@ final class CustomerHomeProjection {
         ),
       ),
       serviceCollections: _serviceCollections(json['service_collections']),
+      discoveryLocationRequired:
+          json['discovery_location_required'] as bool? ?? false,
       projectionStatus: _projection(json['projection_status']),
       generatedAt: _instant(json, 'generated_at'),
     );
@@ -539,6 +549,7 @@ final class CustomerHomeProjection {
   final List<CatalogSellerLeader> leaderboard;
   final List<CustomerHelpShortcut> helpShortcuts;
   final Map<String, CatalogServiceCollection> serviceCollections;
+  final bool discoveryLocationRequired;
   final ProjectionStatus projectionStatus;
   final DateTime generatedAt;
 }
@@ -656,33 +667,101 @@ abstract interface class CatalogQuestionRemote {
 }
 
 final class CatalogApi
-    implements CatalogRemote, DiscoverySuggestionRemote, CatalogQuestionRemote {
-  const CatalogApi(this._client, {String? Function()? postalCodeProvider})
-    : _postalCodeProvider = postalCodeProvider;
+    implements
+        CatalogRemote,
+        DiscoverySuggestionRemote,
+        CatalogQuestionRemote,
+        CatalogLocationRemote {
+  const CatalogApi(
+    this._client, {
+    String? Function()? postalCodeProvider,
+    CatalogBrowseScope Function()? locationScopeProvider,
+    VoidCallback? onLocationRequired,
+  }) : _postalCodeProvider = postalCodeProvider,
+       _locationScopeProvider = locationScopeProvider,
+       _onLocationRequired = onLocationRequired;
   final ApiClient _client;
   final String? Function()? _postalCodeProvider;
+  final CatalogBrowseScope Function()? _locationScopeProvider;
+  final VoidCallback? _onLocationRequired;
 
   @override
-  Future<CustomerHomeProjection> home() async {
-    final postalCode = _postalCodeProvider?.call()?.trim();
+  Future<SavedDiscoveryLocationPage> locations({String cursor = ''}) async {
+    try {
+      return (await _client.send(
+        ApiRequest.get(
+          operation: 'catalog.list_locations',
+          path: '/v1/catalog/locations',
+          query: {
+            if (cursor.isNotEmpty) 'cursor': [cursor],
+          },
+        ),
+        SavedDiscoveryLocationPage.fromJson,
+      )).value;
+    } on ApiFailure catch (failure) {
+      // The accepted pre-geography Catalog release has no location route.
+      // Once required mode is observed, the controller refuses this downgrade.
+      if (cursor.isEmpty && failure.statusCode == 404) {
+        return const SavedDiscoveryLocationPage(
+          requiresLocation: false,
+          items: [],
+        );
+      }
+      rethrow;
+    }
+  }
+
+  Future<T> _located<T>(
+    ApiRequest Function(CatalogBrowseScope? scope) request,
+    T Function(Object?) decode,
+  ) async {
+    final scope = _locationScopeProvider?.call();
+    if (scope?.blocked == true) {
+      throw const ApiDependencyFailure(
+        code: 'CATALOG_LOCATION_UNAVAILABLE',
+        message: 'Saved locations could not be checked.',
+        correlationId: '',
+        retryable: true,
+      );
+    }
+    final result = await _client.send(request(scope), (json) {
+      if (json is Map<String, Object?> &&
+          json['discovery_location_required'] == true) {
+        _onLocationRequired?.call();
+      }
+      return decode(json);
+    });
+    if (_locationScopeProvider?.call().revision != scope?.revision) {
+      throw const ApiCancellationFailure(correlationId: '');
+    }
+    return result.value;
+  }
+
+  Map<String, List<String>> _locationQuery(CatalogBrowseScope? scope) => {
+    if (scope?.location != null)
+      'viewer_address_id': [scope!.location!.addressId],
+  };
+
+  @override
+  Future<CustomerHomeProjection> home() => _located((scope) {
+    final postalCode =
+        (scope?.location?.postalCode ?? _postalCodeProvider?.call())?.trim();
     final safePostalCode =
         postalCode != null &&
             postalCode.length >= 3 &&
             postalCode.length <= 12 &&
-            !RegExp(r'[\s\r\n]').hasMatch(postalCode)
+            !RegExp(r'\s').hasMatch(postalCode)
         ? postalCode
         : null;
-    return (await _client.send(
-      ApiRequest.get(
-        operation: 'catalog.get_customer_home',
-        path: '/v1/home',
-        query: {
-          if (safePostalCode != null) 'postal_code': [safePostalCode],
-        },
-      ),
-      CustomerHomeProjection.fromJson,
-    )).value;
-  }
+    return ApiRequest.get(
+      operation: 'catalog.get_customer_home',
+      path: '/v1/home',
+      query: {
+        ..._locationQuery(scope),
+        if (safePostalCode != null) 'postal_code': [safePostalCode],
+      },
+    );
+  }, CustomerHomeProjection.fromJson);
 
   @override
   Future<CatalogPage<CatalogCategory>> categories() async =>
@@ -699,18 +778,19 @@ final class CatalogApi
     String? categoryId,
     String? cursor,
     int limit = 20,
-  }) async => (await _client.send(
-    ApiRequest.get(
+  }) => _located(
+    (scope) => ApiRequest.get(
       operation: 'catalog.list_items',
       path: '/v1/catalog/items',
       query: {
+        ..._locationQuery(scope),
         if (categoryId != null) 'category_id': [categoryId],
         if (cursor != null) 'cursor': [cursor],
         'limit': ['$limit'],
       },
     ),
     (json) => _page(json, CatalogItem.fromJson),
-  )).value;
+  );
 
   @override
   Future<CatalogPage<CatalogItem>> search({
@@ -718,11 +798,12 @@ final class CatalogApi
     String? categoryId,
     String? cursor,
     int limit = 20,
-  }) async => (await _client.send(
-    ApiRequest.get(
+  }) => _located(
+    (scope) => ApiRequest.get(
       operation: 'catalog.search',
       path: '/v1/catalog/search',
       query: {
+        ..._locationQuery(scope),
         'q': [query],
         if (categoryId != null) 'category_id': [categoryId],
         if (cursor != null) 'cursor': [cursor],
@@ -730,48 +811,50 @@ final class CatalogApi
       },
     ),
     (json) => _page(json, CatalogItem.fromJson),
-  )).value;
+  );
 
   @override
-  Future<CatalogItem> item(String id) async => (await _client.send(
-    ApiRequest.get(
+  Future<CatalogItem> item(String id) => _located(
+    (scope) => ApiRequest.get(
       operation: 'catalog.get_item',
       path: '/v1/catalog/items/${Uri.encodeComponent(id)}',
+      query: _locationQuery(scope),
     ),
     CatalogItem.fromJson,
-  )).value;
+  );
 
   @override
   Future<CatalogQuestion> askQuestion({
     required String itemId,
     required String question,
-  }) async => (await _client.send(
-    ApiRequest.command(
+  }) => _located(
+    (scope) => ApiRequest.command(
       operation: 'catalog.ask_question',
       method: 'POST',
       path: '/v1/catalog/items/${Uri.encodeComponent(itemId)}/questions',
+      query: _locationQuery(scope),
       body: {'question': question.trim()},
     ),
     CatalogQuestion.fromJson,
-  )).value;
+  );
 
   @override
-  Future<List<DiscoverySuggestion>> suggestions(String query) async =>
-      (await _client.send(
-        ApiRequest.get(
-          operation: 'catalog.suggestions',
-          path: '/v1/catalog/suggestions',
-          query: {
-            'q': [query.trim()],
-          },
-        ),
-        (json) {
-          final object = _object(json, 'suggestion page');
-          return List<DiscoverySuggestion>.unmodifiable(
-            _list(object, 'items').map(DiscoverySuggestion.fromJson),
-          );
-        },
-      )).value;
+  Future<List<DiscoverySuggestion>> suggestions(String query) => _located(
+    (scope) => ApiRequest.get(
+      operation: 'catalog.suggestions',
+      path: '/v1/catalog/suggestions',
+      query: {
+        ..._locationQuery(scope),
+        'q': [query.trim()],
+      },
+    ),
+    (json) => List<DiscoverySuggestion>.unmodifiable(
+      _list(
+        _object(json, 'suggestion page'),
+        'items',
+      ).map(DiscoverySuggestion.fromJson),
+    ),
+  );
 }
 
 CatalogPage<T> _page<T>(Object? value, T Function(Object?) decode) {
@@ -782,6 +865,8 @@ CatalogPage<T> _page<T>(Object? value, T Function(Object?) decode) {
     hasMore: _boolean(json, 'has_more'),
     projectionStatus: _projection(json['projection_status']),
     generatedAt: _instant(json, 'generated_at'),
+    discoveryLocationRequired:
+        json['discovery_location_required'] as bool? ?? false,
   );
 }
 
@@ -810,22 +895,56 @@ final class CatalogController extends ChangeNotifier {
   CatalogController({
     required CatalogRemote remote,
     required CustomerHomeCache cache,
+    this.locations,
   }) : _remote = remote,
-       _cache = cache;
+       _cache = cache {
+    _locationRevision = locations?.scope.revision ?? 0;
+    locations?.addListener(_locationChanged);
+  }
 
   final CatalogRemote _remote;
   final CustomerHomeCache _cache;
+  final CatalogLocationController? locations;
   CatalogState _state = const CatalogState(status: CatalogStatus.loading);
-
   CatalogState get state => _state;
+  int _generation = 0;
+  int _locationRevision = 0;
+  bool _disposed = false;
+
+  void _locationChanged() {
+    final revision = locations!.scope.revision;
+    if (_disposed || revision == _locationRevision) return;
+    _locationRevision = revision;
+    ++_generation;
+    _set(const CatalogState(status: CatalogStatus.loading));
+    unawaited(loadHome());
+  }
+
+  bool _current(int generation) => !_disposed && generation == _generation;
 
   Future<void> loadHome() async {
+    if (_disposed) return;
+    final generation = ++_generation;
     _set(CatalogState(status: CatalogStatus.loading, home: _state.home));
     try {
+      if (locations != null && !await locations!.ensureLoaded()) {
+        throw StateError('Saved locations are unavailable.');
+      }
+      if (!_current(generation)) return;
       final home = await _remote.home();
-      if (home.projectionStatus != ProjectionStatus.degraded) {
+      if (!_current(generation)) return;
+      if (home.discoveryLocationRequired &&
+          locations?.scope.requiresLocation == false) {
+        locations!.observeRequired();
+        return;
+      }
+      // Eligibility can be revoked while offline. A location-scoped projection
+      // must be reauthorized by the server before it can be displayed.
+      if (locations?.scope.requiresLocation != true &&
+          home.projectionStatus != ProjectionStatus.degraded) {
         await _cache.write(home);
       }
+      if (!_current(generation)) return;
       _set(
         CatalogState(
           status:
@@ -838,23 +957,47 @@ final class CatalogController extends ChangeNotifier {
         ),
       );
     } on ApiTransportFailure {
-      final cached = await _cache.read();
-      _set(
-        CatalogState(
-          status: cached == null
-              ? CatalogStatus.failure
-              : CatalogStatus.offline,
-          home: cached,
-        ),
-      );
+      if (!_current(generation)) return;
+      if (locations?.scope.requiresLocation == true ||
+          locations?.scope.blocked == true) {
+        _set(const CatalogState(status: CatalogStatus.failure));
+        return;
+      }
+      try {
+        final cached = await _cache.read();
+        if (!_current(generation)) return;
+        _set(
+          CatalogState(
+            status: cached == null
+                ? CatalogStatus.failure
+                : CatalogStatus.offline,
+            home: cached,
+          ),
+        );
+      } catch (_) {
+        if (_current(generation)) {
+          _set(const CatalogState(status: CatalogStatus.failure));
+        }
+      }
     } catch (_) {
-      _set(CatalogState(status: CatalogStatus.failure, home: _state.home));
+      if (_current(generation)) {
+        _set(const CatalogState(status: CatalogStatus.failure));
+      }
     }
   }
 
   void _set(CatalogState next) {
+    if (_disposed) return;
     _state = next;
     notifyListeners();
+  }
+
+  @override
+  void dispose() {
+    _disposed = true;
+    ++_generation;
+    locations?.removeListener(_locationChanged);
+    super.dispose();
   }
 }
 

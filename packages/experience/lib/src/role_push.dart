@@ -126,6 +126,9 @@ final class RolePushRegistration {
   StreamSubscription<String>? _tokens;
   StreamSubscription<Map<String, String>>? _interactions;
   bool _started = false;
+  bool _closed = false;
+  int _generation = 0;
+  Future<void>? _retryInFlight;
   bool _authorized = false;
   bool _initialInteractionHandled = false;
   String? _lastToken;
@@ -134,67 +137,100 @@ final class RolePushRegistration {
   RolePushRegistrationStatus get status => _status;
 
   Future<void> start() async {
-    if (_started) return;
+    if (_closed || _started) return;
     _started = true;
-    _interactions = _messaging.interactions.listen(
-      _handleInteraction,
-      onError: (_) {},
-    );
+    final generation = _generation;
+    _interactions = _messaging.interactions.listen((data) {
+      if (_active(generation)) _handleInteraction(data);
+    }, onError: (_) {});
     await retry();
   }
 
-  Future<void> retry() async {
+  Future<void> retry() {
+    if (_closed) return Future<void>.value();
     if (!_started) return start();
+    final pending = _retryInFlight;
+    if (pending != null) return pending;
+    final operation = _retry(_generation);
+    _retryInFlight = operation;
+    return operation.whenComplete(() {
+      if (identical(_retryInFlight, operation)) _retryInFlight = null;
+    });
+  }
+
+  bool _active(int generation) =>
+      !_closed && _started && generation == _generation;
+
+  Future<void> _retry(int generation) async {
     try {
       if (!_initialInteractionHandled) {
         _initialInteractionHandled = true;
-        _handleInteraction(await _messaging.initialInteraction());
+        final interaction = await _messaging.initialInteraction();
+        if (!_active(generation)) return;
+        _handleInteraction(interaction);
       }
+      if (!_active(generation)) return;
       if (!_authorized) {
         _setStatus(RolePushRegistrationStatus.requestingPermission);
-        _authorized = await _messaging.authorize();
+        final authorized = await _messaging.authorize();
+        if (!_active(generation)) return;
+        _authorized = authorized;
       }
       if (!_authorized) {
         _setStatus(RolePushRegistrationStatus.denied);
         return;
       }
-      _tokens ??= _messaging.tokenRefreshes.listen((value) {
-        _lastToken = value;
-        unawaited(_registerSafely(value));
-      }, onError: (_) => _setStatus(RolePushRegistrationStatus.unavailable));
+      _tokens ??= _messaging.tokenRefreshes.listen(
+        (value) {
+          if (!_active(generation)) return;
+          _lastToken = value;
+          unawaited(_registerSafely(value, generation));
+        },
+        onError: (_) {
+          if (_active(generation)) {
+            _setStatus(RolePushRegistrationStatus.unavailable);
+          }
+        },
+      );
       final current = _lastToken ?? await _messaging.token();
+      if (!_active(generation)) return;
       if (current == null || current.isEmpty) {
         _setStatus(RolePushRegistrationStatus.unavailable);
         return;
       }
       _lastToken = current;
-      await _registerSafely(current);
+      await _registerSafely(current, generation);
     } catch (_) {
-      _setStatus(RolePushRegistrationStatus.unavailable);
-      // Push is optional. Authentication and operational queues remain usable
-      // when Firebase, APNS or the notification service is unavailable.
+      if (_active(generation)) {
+        _setStatus(RolePushRegistrationStatus.unavailable);
+      }
+      // Push is optional; authentication remains available during outages.
     }
   }
 
-  Future<void> _registerSafely(String token) async {
+  Future<void> _registerSafely(String token, int generation) async {
+    if (!_active(generation)) return;
     _setStatus(RolePushRegistrationStatus.registering);
     try {
       await _remote.register(token: token, platform: platform, locale: locale);
-      _setStatus(RolePushRegistrationStatus.registered);
+      if (_active(generation)) {
+        _setStatus(RolePushRegistrationStatus.registered);
+      }
     } catch (_) {
-      _setStatus(RolePushRegistrationStatus.unavailable);
-      // Explicit retry, token refresh and the next authenticated launch are
-      // safe recovery paths.
+      if (_active(generation)) {
+        _setStatus(RolePushRegistrationStatus.unavailable);
+      }
     }
   }
 
   void _setStatus(RolePushRegistrationStatus value) {
-    if (_status == value) return;
+    if (_closed || _status == value) return;
     _status = value;
     onStatusChanged?.call(value);
   }
 
   void _handleInteraction(Map<String, String>? data) {
+    if (_closed || !_started) return;
     final raw = data?['deep_link'];
     final uri = raw == null ? null : Uri.tryParse(raw);
     if (uri == null ||
@@ -210,15 +246,23 @@ final class RolePushRegistration {
   }
 
   Future<void> dispose({bool unregister = false}) async {
-    await _tokens?.cancel();
-    await _interactions?.cancel();
+    if (_closed) return;
+    // Fence pending provider replies and detach ownership before any await.
+    _closed = true;
+    _started = false;
+    ++_generation;
+    final tokens = _tokens, interactions = _interactions;
     _tokens = null;
     _interactions = null;
-    _started = false;
+    _retryInFlight = null;
     _authorized = false;
-    _initialInteractionHandled = false;
     _lastToken = null;
-    _setStatus(RolePushRegistrationStatus.idle);
+    _status = RolePushRegistrationStatus.idle;
+    try {
+      await tokens?.cancel();
+    } finally {
+      await interactions?.cancel();
+    }
     if (!unregister) return;
     try {
       await _remote.unregister();
@@ -269,13 +313,20 @@ final class RolePushLifecycle {
       allowedScheme: allowedScheme,
       onDeepLink: onDeepLink,
     );
+    final previous = _registration;
     _registration = registration;
+    await previous?.dispose();
+    if (!identical(_registration, registration)) {
+      await registration.dispose();
+      return;
+    }
     await registration.start();
   }
 
   Future<void> end(bool unregister) async {
-    await _registration?.dispose(unregister: unregister);
+    final previous = _registration;
     _registration = null;
+    await previous?.dispose(unregister: unregister);
   }
 }
 

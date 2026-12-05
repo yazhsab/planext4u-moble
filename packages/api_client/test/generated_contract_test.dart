@@ -371,7 +371,7 @@ void main() {
       }
     }
 
-    expect(typedCommands, 20);
+    expect(typedCommands, 29);
     expect(bodylessOperations, allowedBodylessOperations);
   });
 
@@ -410,23 +410,17 @@ void main() {
     expect(properties, contains('media_asset_id'));
   });
 
-  test('supply commands publish typed bodies and concurrency headers', () {
+  test('supply commands publish typed or explicitly bodyless contracts', () {
     final contract = _readContract('supply.openapi.json');
     final paths = contract['paths']! as Map<String, Object?>;
     var typedCommands = 0;
+    final bodylessCommands = <String>{};
 
     for (final pathItem in paths.values.whereType<Map<String, Object?>>()) {
       for (final method in const ['post', 'put', 'patch']) {
         final operation = pathItem[method];
         if (operation is! Map<String, Object?>) continue;
         final operationId = operation['operationId']! as String;
-        final requestBody = operation['requestBody']! as Map<String, Object?>;
-        expect(requestBody['required'], isTrue, reason: operationId);
-        final content = requestBody['content']! as Map<String, Object?>;
-        final jsonContent =
-            content['application/json']! as Map<String, Object?>;
-        final schema = jsonContent['schema']! as Map<String, Object?>;
-        expect(schema[r'$ref'], startsWith('#/components/schemas/'));
         final parameters =
             (operation['parameters'] as List<Object?>? ?? const [])
                 .whereType<Map<String, Object?>>();
@@ -438,11 +432,32 @@ void main() {
           isTrue,
           reason: '$operationId must require an idempotency key',
         );
-        typedCommands += 1;
+        if (operation['x-planext4u-bodyless-command'] == true) {
+          expect(operation['requestBody'], isNull, reason: operationId);
+          expect(
+            parameters.any(
+              (parameter) =>
+                  parameter[r'$ref'] == '#/components/parameters/IfMatch',
+            ),
+            isTrue,
+            reason: '$operationId must bind the reviewed revision',
+          );
+          bodylessCommands.add(operationId);
+        } else {
+          final requestBody = operation['requestBody']! as Map<String, Object?>;
+          expect(requestBody['required'], isTrue, reason: operationId);
+          final content = requestBody['content']! as Map<String, Object?>;
+          final jsonContent =
+              content['application/json']! as Map<String, Object?>;
+          final schema = jsonContent['schema']! as Map<String, Object?>;
+          expect(schema[r'$ref'], startsWith('#/components/schemas/'));
+          typedCommands += 1;
+        }
       }
     }
 
-    expect(typedCommands, 15);
+    expect(typedCommands, 22);
+    expect(bodylessCommands, {'submitVendorPromotionReview'});
   });
 
   test('rider commands publish typed or intentional bodyless contracts', () {
@@ -451,6 +466,7 @@ void main() {
     const allowedBodylessOperations = {
       'acceptRiderOffer',
       'endRiderDuty',
+      'endRiderDutySession',
       'markRiderPickup',
     };
     var typedCommands = 0;
@@ -485,7 +501,7 @@ void main() {
       }
     }
 
-    expect(typedCommands, 7);
+    expect(typedCommands, 11);
     expect(bodylessOperations, allowedBodylessOperations);
   });
 
@@ -539,7 +555,7 @@ void main() {
         typedCommands += 1;
       }
     }
-    expect(typedCommands, 8);
+    expect(typedCommands, 20);
     expect(bodylessOperations, allowedBodylessOperations);
 
     for (final schemaName in const [
@@ -560,7 +576,17 @@ void main() {
     }
     final media = schemas['MediaPresentation']! as Map<String, Object?>;
     final mediaProperties = media['properties']! as Map<String, Object?>;
-    expect(mediaProperties, isNot(contains('asset_id')));
+    expect(mediaProperties, contains('asset_id'));
+    expect(mediaProperties, contains('resolve_path'));
+    for (final secret in const [
+      'object_key',
+      'owner_id',
+      'storage_key',
+      'grant',
+      'upload_url',
+    ]) {
+      expect(mediaProperties, isNot(contains(secret)));
+    }
 
     for (final entry in const {
       '/v1/homes/listings': 'HomeListingPage',

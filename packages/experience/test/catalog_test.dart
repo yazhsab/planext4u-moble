@@ -7,6 +7,30 @@ import 'package:planext4u_api_client/planext4u_api_client.dart';
 import 'package:planext4u_experience/planext4u_experience.dart';
 
 void main() {
+  testWidgets('home keeps discovery free of fixed ad placements', (
+    tester,
+  ) async {
+    final controller = CatalogController(
+      remote: FixedCatalogRemote(CustomerHomeProjection.fromJson(homeJson())),
+      cache: MemoryCustomerHomeCache(),
+    );
+    addTearDown(controller.dispose);
+    await controller.loadHome();
+    await tester.pumpWidget(
+      MaterialApp(
+        supportedLocales: Planext4uLocalizations.supportedLocales,
+        localizationsDelegates: Planext4uLocalizations.localizationsDelegates,
+        home: CustomerHomeScreen(
+          controller: controller,
+          advertisementBuilder: (_, placement) =>
+              Text('Optional ${placement.wireValue}'),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+    expect(find.textContaining('Optional '), findsNothing);
+    expect(tester.takeException(), isNull);
+  });
   test('home contract decodes integer money and projection freshness', () {
     final home = CustomerHomeProjection.fromJson(homeJson());
     expect(home.categories.single.name, 'Daily needs');

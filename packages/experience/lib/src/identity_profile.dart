@@ -3,6 +3,8 @@ import 'package:planext4u_api_client/planext4u_api_client.dart';
 import 'package:planext4u_core/planext4u_core.dart';
 import 'package:planext4u_identity/planext4u_identity.dart';
 
+enum AccountLanguageApplyStatus { idle, applying, applied, failure }
+
 enum IdentityProfileStatus {
   idle,
   loading,
@@ -33,18 +35,82 @@ final class IdentityProfileController extends ChangeNotifier {
   IdentityProfileController({
     required AppRole expectedRole,
     required IdentityProfileRemote remote,
+    Future<bool> Function(String locale)? applyAppLocale,
+    bool Function()? isScopeActive,
   }) : _expectedRole = expectedRole,
-       _remote = remote;
+       _remote = remote,
+       _applyAppLocale = applyAppLocale,
+       _active = isScopeActive ?? _alwaysActive;
 
   final AppRole _expectedRole;
   final IdentityProfileRemote _remote;
+  final Future<bool> Function(String locale)? _applyAppLocale;
+  final bool Function() _active;
+  bool _disposed = false;
+  bool get isDisposed => _disposed;
+  bool get _current {
+    try {
+      return !_disposed && _active();
+    } catch (_) {
+      return false;
+    }
+  }
+
+  AccountLanguageApplyStatus _appLanguageStatus =
+      AccountLanguageApplyStatus.idle;
+  AccountLanguageApplyStatus get appLanguageStatus => _appLanguageStatus;
+  bool get hasAppLanguageAction => _applyAppLocale != null;
+  bool get canApplyAccountLanguage =>
+      _current &&
+      _applyAppLocale != null &&
+      _state.current != null &&
+      !_state.busy &&
+      _appLanguageStatus != AccountLanguageApplyStatus.applying;
+
+  Future<void> useAccountLanguageInApp() async {
+    if (!canApplyAccountLanguage) return;
+    final current = _state.current!;
+    _appLanguageStatus = AccountLanguageApplyStatus.applying;
+    notifyListeners();
+    try {
+      // Uses the accepted account value, never an unsaved form selection.
+      final fresh = await _remote.current();
+      if (!_current) return;
+      _validateScope(fresh);
+      if (fresh.identityId != current.identityId ||
+          fresh.tenantId != current.tenantId ||
+          fresh.country != current.country) {
+        throw const FormatException('Account language scope changed.');
+      }
+      _set(
+        IdentityProfileState(
+          status: IdentityProfileStatus.ready,
+          current: fresh,
+        ),
+      );
+      final applied = await _applyAppLocale!(fresh.profile.locale);
+      if (!_current) return;
+      _appLanguageStatus = applied
+          ? AccountLanguageApplyStatus.applied
+          : AccountLanguageApplyStatus.failure;
+    } catch (_) {
+      if (!_current) return;
+      _appLanguageStatus = AccountLanguageApplyStatus.failure;
+    }
+    if (_current) notifyListeners();
+  }
+
   IdentityProfileState _state = const IdentityProfileState();
 
   AppRole get expectedRole => _expectedRole;
   IdentityProfileState get state => _state;
 
   Future<void> load() async {
-    if (_state.busy) return;
+    if (!_current ||
+        _state.busy ||
+        _appLanguageStatus == AccountLanguageApplyStatus.applying) {
+      return;
+    }
     _set(
       IdentityProfileState(
         status: IdentityProfileStatus.loading,
@@ -53,6 +119,7 @@ final class IdentityProfileController extends ChangeNotifier {
     );
     try {
       final current = await _remote.current();
+      if (!_current) return;
       _validateScope(current);
       _set(
         IdentityProfileState(
@@ -84,7 +151,12 @@ final class IdentityProfileController extends ChangeNotifier {
     required String timeZone,
   }) async {
     final current = _state.current;
-    if (current == null || _state.busy) return;
+    if (!_current ||
+        current == null ||
+        _state.busy ||
+        _appLanguageStatus == AccountLanguageApplyStatus.applying) {
+      return;
+    }
     final name = displayName.trim();
     final localeCode = locale.trim();
     final zone = timeZone.trim();
@@ -109,6 +181,7 @@ final class IdentityProfileController extends ChangeNotifier {
         locale: localeCode,
         timeZone: zone,
       );
+      if (!_current) return;
       if (updated.displayName != name ||
           updated.locale != localeCode ||
           updated.timeZone != zone ||
@@ -125,6 +198,7 @@ final class IdentityProfileController extends ChangeNotifier {
         ),
       );
     } on ApiConflictFailure {
+      if (!_current) return;
       await _recoverConflict(current);
     } on ApiTransportFailure {
       _unavailable(
@@ -152,6 +226,7 @@ final class IdentityProfileController extends ChangeNotifier {
   Future<void> _recoverConflict(CurrentIdentityProfile previous) async {
     try {
       final current = await _remote.current();
+      if (!_current) return;
       _validateScope(current);
       _set(
         IdentityProfileState(
@@ -190,10 +265,20 @@ final class IdentityProfileController extends ChangeNotifier {
   }
 
   void _set(IdentityProfileState value) {
+    if (!_current) return;
     _state = value;
     notifyListeners();
   }
+
+  @override
+  void dispose() {
+    if (_disposed) return;
+    _disposed = true;
+    super.dispose();
+  }
 }
+
+bool _alwaysActive() => true;
 
 CurrentIdentityProfile _withProfile(
   CurrentIdentityProfile current,

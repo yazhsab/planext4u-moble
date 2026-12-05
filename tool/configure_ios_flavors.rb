@@ -134,10 +134,12 @@ APPS.each do |app_name, app|
 
   project.build_configurations.each do |configuration|
     configuration.build_settings['IPHONEOS_DEPLOYMENT_TARGET'] = IOS_DEPLOYMENT_TARGET
+    configuration.build_settings['SUPPORTED_PLATFORMS'] = 'iphoneos iphonesimulator'
   end
   [runner, runner_tests].each do |target|
     target.build_configurations.each do |configuration|
       configuration.build_settings['IPHONEOS_DEPLOYMENT_TARGET'] = IOS_DEPLOYMENT_TARGET
+      configuration.build_settings['SUPPORTED_PLATFORMS'] = 'iphoneos iphonesimulator'
     end
   end
 
@@ -165,10 +167,12 @@ APPS.each do |app_name, app|
       project_config = project.add_build_configuration(configuration_name, type)
       project_config.build_settings = deep_copy(source_project_config.build_settings)
       project_config.build_settings['IPHONEOS_DEPLOYMENT_TARGET'] = IOS_DEPLOYMENT_TARGET
+      project_config.build_settings['SUPPORTED_PLATFORMS'] = 'iphoneos iphonesimulator'
 
       target_config = runner.add_build_configuration(configuration_name, type)
       target_config.build_settings = deep_copy(source_target_config.build_settings)
       target_config.build_settings['IPHONEOS_DEPLOYMENT_TARGET'] = IOS_DEPLOYMENT_TARGET
+      target_config.build_settings['SUPPORTED_PLATFORMS'] = 'iphoneos iphonesimulator'
       target_config.base_configuration_reference = file_reference
       target_config.build_settings['APP_DISPLAY_NAME'] = "#{app[:display_name]}#{flavor[:display_suffix]}"
       target_config.build_settings['CODE_SIGN_ENTITLEMENTS'] = 'Runner/Runner.entitlements'
@@ -181,6 +185,7 @@ APPS.each do |app_name, app|
       test_config = runner_tests.add_build_configuration(configuration_name, type)
       test_config.build_settings = deep_copy(source_test_config.build_settings)
       test_config.build_settings['IPHONEOS_DEPLOYMENT_TARGET'] = IOS_DEPLOYMENT_TARGET
+      test_config.build_settings['SUPPORTED_PLATFORMS'] = 'iphoneos iphonesimulator'
       test_config.build_settings['PRODUCT_BUNDLE_IDENTIFIER'] = "#{app[:bundle_id]}#{flavor[:identifier_suffix]}.RunnerTests"
       test_config.build_settings['SWIFT_VERSION'] = '5.0'
     end

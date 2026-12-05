@@ -76,7 +76,7 @@ void main() {
     expect(audioButton.onPressed, isNull);
     expect(videoButton.onPressed, isNull);
     expect(
-      find.textContaining('WebRTC provider is configured'),
+      find.text('Secure calling is unavailable right now.'),
       findsOneWidget,
     );
     expect(events, isEmpty);

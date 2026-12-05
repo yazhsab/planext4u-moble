@@ -2,6 +2,21 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:planext4u_config/planext4u_config.dart';
 
 void main() {
+  test('public builds use the agreed India product scope', () {
+    expect(AppConfig.fromPublicDefines({}).country, 'IN');
+    expect(AppConfig.fromPublicDefines({'APP_COUNTRY': ' in '}).country, 'IN');
+    for (final environment in ['development', 'staging', 'production']) {
+      for (final country in ['', 'NG', ' ng ', 'US', 'IN,NG']) {
+        expect(
+          () => AppConfig.fromPublicDefines({
+            'APP_ENV': environment,
+            'APP_COUNTRY': country,
+          }),
+          throwsFormatException,
+        );
+      }
+    }
+  });
   test('accepts local HTTP only for development', () {
     final config = AppConfig.parse(
       rawEnvironment: 'dev',

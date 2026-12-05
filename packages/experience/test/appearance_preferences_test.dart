@@ -96,24 +96,88 @@ void main() {
     );
     await tester.pumpAndSettle();
 
-    await tester.drag(
-      find.byKey(const ValueKey('appearance-preferences-list')),
-      const Offset(0, -700),
-    );
-    await tester.pumpAndSettle();
     final motion = find.byKey(const ValueKey('appearance-reduce-motion'));
+    await _showAppearance(tester, motion);
+    await tester.pumpAndSettle();
     expect(motion, findsOneWidget);
     await tester.tap(motion);
     await tester.pumpAndSettle();
     expect(controller.state.preferences.reduceMotion, isTrue);
 
     final dataSaver = find.byKey(const ValueKey('appearance-data-saver'));
+    await _showAppearance(tester, dataSaver);
+    await tester.pumpAndSettle();
     expect(dataSaver, findsOneWidget);
     await tester.tap(dataSaver);
     await tester.pumpAndSettle();
     expect(controller.state.preferences.dataSaver, isTrue);
     expect(store.writes, hasLength(2));
   });
+
+  for (final locale in Planext4uLocalizations.supportedLocales) {
+    testWidgets(
+      '${locale.languageCode} appearance choices wrap and remain operable at 320 px and 200% text',
+      (tester) async {
+        tester.view.physicalSize = const Size(320, 800);
+        tester.view.devicePixelRatio = 1;
+        tester.platformDispatcher.textScaleFactorTestValue = 2;
+        addTearDown(tester.view.resetPhysicalSize);
+        addTearDown(tester.view.resetDevicePixelRatio);
+        addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+        final store = _AppearanceStore();
+        final controller = AppearancePreferencesController(store);
+        addTearDown(controller.dispose);
+        final copy = Planext4uLocalizations(locale).appearance;
+        await tester.pumpWidget(
+          MaterialApp(
+            locale: locale,
+            supportedLocales: Planext4uLocalizations.supportedLocales,
+            localizationsDelegates:
+                Planext4uLocalizations.localizationsDelegates,
+            home: AppearancePreferencesScreen(controller: controller),
+          ),
+        );
+        await tester.pumpAndSettle();
+        expect(find.text(copy(AppearanceText.title)), findsOneWidget);
+        for (final value in AppearanceThemePreference.values) {
+          final tile = find.byKey(
+            ValueKey('appearance-theme-${value.wireValue}'),
+          );
+          await _showAppearance(tester, tile);
+          await tester.pumpAndSettle();
+          expect(tester.getSize(tile).width, greaterThan(200));
+          await tester.tap(tile);
+          await tester.pumpAndSettle();
+          expect(controller.state.preferences.theme, value);
+          expect(tester.takeException(), isNull);
+        }
+        for (final value in AppearanceTextScalePreference.values) {
+          final tile = find.byKey(
+            ValueKey('appearance-text-${value.wireValue}'),
+          );
+          await _showAppearance(tester, tile);
+          await tester.pumpAndSettle();
+          await tester.tap(tile);
+          await tester.pumpAndSettle();
+          expect(controller.state.preferences.textScale, value);
+          expect(tester.takeException(), isNull);
+        }
+        expect(controller.state.notice, AppearanceNotice.saved);
+        store.failWrites = true;
+        final tile = find.byKey(const ValueKey('appearance-text-SYSTEM'));
+        await _showAppearance(tester, tile, backwards: true);
+        await tester.pumpAndSettle();
+        await tester.tap(tile);
+        await tester.pumpAndSettle();
+        expect(
+          controller.state.preferences.textScale,
+          AppearanceTextScalePreference.extraLarge,
+        );
+        expect(find.text(copy(AppearanceText.saveFailed)), findsOneWidget);
+        expect(tester.takeException(), isNull);
+      },
+    );
+  }
 
   testWidgets('appearance settings fit a narrow device at 200% text', (
     tester,
@@ -157,4 +221,23 @@ final class _AppearanceStore implements AppearancePreferencesStore {
     writes.add(next);
     value = next;
   }
+}
+
+Future<void> _showAppearance(
+  WidgetTester tester,
+  Finder target, {
+  bool backwards = false,
+}) async {
+  await tester.scrollUntilVisible(
+    target,
+    backwards ? -200 : 200,
+    scrollable: find
+        .descendant(
+          of: find.byKey(const ValueKey('appearance-preferences-list')),
+          matching: find.byType(Scrollable),
+        )
+        .first,
+  );
+  await tester.ensureVisible(target);
+  await tester.pumpAndSettle();
 }

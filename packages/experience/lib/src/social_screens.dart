@@ -4,16 +4,32 @@ import 'package:flutter/material.dart';
 import 'package:planext4u_design_system/planext4u_design_system.dart';
 
 import 'social.dart';
+import 'customer_advertising.dart';
+import 'social_recipients.dart';
+import 'social_recipient_screens.dart';
+import 'social_visual.dart';
+import 'social_visual_screens.dart';
+import 'social_avatar.dart';
+import 'social_avatar_screens.dart';
+import 'social_library.dart';
+import 'social_library_screens.dart';
+import 'social_profile_owner_screens.dart';
 
 final class CustomerSocialScreen extends StatefulWidget {
   const CustomerSocialScreen({
     required this.controller,
     this.initialPostId,
+    this.onOpenCommunity,
+    this.onMessageRecipient,
+    this.advertisementBuilder,
     super.key,
   });
 
+  final CustomerAdvertisementBuilder? advertisementBuilder;
   final SocialController controller;
   final String? initialPostId;
+  final VoidCallback? onOpenCommunity;
+  final Future<void> Function(SocialRecipientEntry)? onMessageRecipient;
 
   @override
   State<CustomerSocialScreen> createState() => _CustomerSocialScreenState();
@@ -62,6 +78,49 @@ class _CustomerSocialScreenState extends State<CustomerSocialScreen> {
       appBar: AppBar(
         title: const Text('Socio'),
         actions: [
+          if (widget.controller.socialOwnerProfile != null)
+            IconButton(
+              key: const ValueKey('social-owner-settings'),
+              tooltip: 'My social profile and privacy',
+              onPressed: () async {
+                await Navigator.of(context).push(
+                  MaterialPageRoute<void>(
+                    builder: (_) => SocialOwnerProfileScreen(
+                      remote: widget.controller.socialOwnerProfile!,
+                    ),
+                  ),
+                );
+                if (mounted) await widget.controller.loadFeed();
+              },
+              icon: const Icon(Icons.manage_accounts_outlined),
+            ),
+          if (widget.controller.socialLibrary != null) ...[
+            IconButton(
+              key: const ValueKey('social-collections'),
+              tooltip: 'My collections',
+              onPressed: () => Navigator.of(context).push(
+                MaterialPageRoute<void>(
+                  builder: (_) => SocialLibraryScreen(
+                    remote: widget.controller.socialLibrary!,
+                  ),
+                ),
+              ),
+              icon: const Icon(Icons.collections_bookmark_outlined),
+            ),
+            IconButton(
+              key: const ValueKey('social-follow-requests'),
+              tooltip: 'Follow requests',
+              onPressed: () => Navigator.of(context).push(
+                MaterialPageRoute<void>(
+                  builder: (_) => SocialLibraryScreen(
+                    remote: widget.controller.socialLibrary!,
+                    kind: SocialLibraryKind.requests,
+                  ),
+                ),
+              ),
+              icon: const Icon(Icons.person_add_alt_outlined),
+            ),
+          ],
           IconButton(
             tooltip: 'Refresh Socio feed',
             onPressed: state.loading ? null : widget.controller.loadFeed,
@@ -69,13 +128,49 @@ class _CustomerSocialScreenState extends State<CustomerSocialScreen> {
           ),
         ],
       ),
-      floatingActionButton: FloatingActionButton.extended(
-        key: const ValueKey('create-social-post'),
-        onPressed: state.submitting ? null : _compose,
-        icon: const Icon(Icons.edit_outlined),
-        label: const Text('Create post'),
+      body: Planext4uReadingPane(
+        maxWidth: 720,
+        child: SafeArea(child: _body(state)),
       ),
-      body: SafeArea(child: _body(state)),
+    );
+  }
+
+  Widget _actions(SocialState state) {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    return Padding(
+      padding: const EdgeInsets.only(bottom: 16),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          FilledButton.icon(
+            key: const ValueKey('create-social-post'),
+            onPressed: state.submitting ? null : _compose,
+            icon: const Icon(Icons.edit_outlined),
+            label: const Text('Create post'),
+          ),
+          if (widget.onOpenCommunity case final openCommunity?) ...[
+            const SizedBox(height: 8),
+            Material(
+              color: colors.surfaceContainerLow,
+              borderRadius: BorderRadius.circular(Planext4uRadii.control),
+              clipBehavior: Clip.antiAlias,
+              child: ListTile(
+                key: const ValueKey('social-community-entry'),
+                onTap: openCommunity,
+                leading: const Planext4uIconTile(
+                  Icons.play_circle_outline_rounded,
+                  size: 34,
+                ),
+                title: const Text('Stories, reels and messages'),
+                trailing: const ExcludeSemantics(
+                  child: Icon(Icons.chevron_right_rounded),
+                ),
+              ),
+            ),
+          ],
+        ],
+      ),
     );
   }
 
@@ -101,10 +196,12 @@ class _CustomerSocialScreenState extends State<CustomerSocialScreen> {
         onRefresh: widget.controller.loadFeed,
         child: ListView(
           physics: const AlwaysScrollableScrollPhysics(),
-          children: const [
-            SizedBox(height: 96),
-            Planext4uStatePanel(
+          padding: const EdgeInsets.fromLTRB(16, 16, 16, 24),
+          children: [
+            _actions(state),
+            const Planext4uStatePanel(
               state: Planext4uViewState.empty,
+              emptyIcon: Icons.forum_outlined,
               title: 'Your Socio feed is ready',
               message: 'Follow local people or create the first update.',
             ),
@@ -116,21 +213,47 @@ class _CustomerSocialScreenState extends State<CustomerSocialScreen> {
       onRefresh: widget.controller.loadFeed,
       child: ListView.builder(
         key: const ValueKey('social-feed'),
-        padding: const EdgeInsets.only(bottom: 96),
+        padding: const EdgeInsets.fromLTRB(16, 8, 16, 24),
         itemCount:
+            1 +
             state.items.length +
             (state.canLoadMore || state.message != null || state.submitting
                 ? 1
-                : 0),
+                : 0) +
+            (widget.advertisementBuilder == null ? 0 : 1),
         itemBuilder: (context, index) {
+          if (index == 0) return _actions(state);
+          index--;
+          if (widget.advertisementBuilder != null) {
+            if (index == 0) {
+              return widget.advertisementBuilder!(
+                context,
+                CustomerAdvertisingPlacement.socialFeed,
+              );
+            }
+            index--;
+          }
           if (index < state.items.length) {
             final post = state.items[index];
             return _SocialPostCard(
               key: ValueKey('social-post-${post.id}'),
               post: post,
+              visualMedia: widget.controller.visualMedia,
+              avatars: widget.controller.socialAvatars,
               disabled: state.submitting,
               onLike: () => widget.controller.toggleLike(post),
               onSave: () => widget.controller.toggleSave(post),
+              onCollection:
+                  widget.controller.socialLibrary == null || !post.published
+                  ? null
+                  : () => Navigator.of(context).push(
+                      MaterialPageRoute<void>(
+                        builder: (_) => SocialLibraryScreen(
+                          remote: widget.controller.socialLibrary!,
+                          postToAddId: post.id,
+                        ),
+                      ),
+                    ),
               onComments: () => _openComments(post.id),
               onReport: () => _report(post),
               onProfile: () => Navigator.of(context).push(
@@ -138,6 +261,7 @@ class _CustomerSocialScreenState extends State<CustomerSocialScreen> {
                   builder: (_) => SocialProfileScreen(
                     controller: widget.controller,
                     profileId: post.author.id,
+                    onMessageRecipient: widget.onMessageRecipient,
                   ),
                 ),
               ),
@@ -243,29 +367,32 @@ class _ComposeSocialScreenState extends State<_ComposeSocialScreen> {
   @override
   Widget build(BuildContext context) => Scaffold(
     appBar: AppBar(title: const Text('Create Socio post')),
-    body: SafeArea(
-      child: ListView(
-        padding: const EdgeInsets.all(Planext4uSpacing.x4),
-        children: [
-          TextField(
-            key: const ValueKey('social-post-body'),
-            controller: _text,
-            autofocus: true,
-            minLines: 5,
-            maxLines: 10,
-            maxLength: 2000,
-            decoration: const InputDecoration(
-              hintText: 'Share a useful update with your community',
+    body: Planext4uReadingPane(
+      maxWidth: 720,
+      child: SafeArea(
+        child: ListView(
+          padding: const EdgeInsets.all(Planext4uSpacing.x4),
+          children: [
+            TextField(
+              key: const ValueKey('social-post-body'),
+              controller: _text,
+              autofocus: true,
+              minLines: 5,
+              maxLines: 10,
+              maxLength: 2000,
+              decoration: const InputDecoration(
+                hintText: 'Share a useful update with your community',
+              ),
             ),
-          ),
-          const SizedBox(height: Planext4uSpacing.x3),
-          FilledButton.icon(
-            key: const ValueKey('submit-social-post'),
-            onPressed: _submit,
-            icon: const Icon(Icons.send_outlined),
-            label: const Text('Post'),
-          ),
-        ],
+            const SizedBox(height: Planext4uSpacing.x3),
+            FilledButton.icon(
+              key: const ValueKey('submit-social-post'),
+              onPressed: _submit,
+              icon: const Icon(Icons.send_outlined),
+              label: const Text('Post'),
+            ),
+          ],
+        ),
       ),
     ),
   );
@@ -274,9 +401,12 @@ class _ComposeSocialScreenState extends State<_ComposeSocialScreen> {
 final class _SocialPostCard extends StatelessWidget {
   const _SocialPostCard({
     required this.post,
+    this.visualMedia,
+    this.avatars,
     required this.disabled,
     required this.onLike,
     required this.onSave,
+    this.onCollection,
     required this.onComments,
     required this.onReport,
     required this.onProfile,
@@ -284,9 +414,12 @@ final class _SocialPostCard extends StatelessWidget {
   });
 
   final SocialPost post;
+  final SocialVisualRemote? visualMedia;
+  final SocialAvatarReader? avatars;
   final bool disabled;
   final VoidCallback onLike;
   final VoidCallback onSave;
+  final VoidCallback? onCollection;
   final VoidCallback onComments;
   final VoidCallback onReport;
   final VoidCallback onProfile;
@@ -323,8 +456,11 @@ final class _SocialPostCard extends StatelessWidget {
                     padding: const EdgeInsets.symmetric(vertical: 4),
                     child: Row(
                       children: [
-                        CircleAvatar(
-                          child: Text(post.author.displayName.characters.first),
+                        SocialProfileAvatar(
+                          profileId: post.author.id,
+                          avatarAssetId: post.author.avatarAssetId,
+                          reader: avatars,
+                          label: post.author.displayName,
                         ),
                         const SizedBox(width: Planext4uSpacing.x3),
                         Expanded(
@@ -380,6 +516,12 @@ final class _SocialPostCard extends StatelessWidget {
           ),
           const SizedBox(height: Planext4uSpacing.x3),
           Text(post.body),
+          if (post.published)
+            SocialPostMediaButton(
+              remote: visualMedia,
+              postId: post.id,
+              assetIds: post.mediaAssetIds,
+            ),
           if (post.hashtags.isNotEmpty) ...[
             const SizedBox(height: Planext4uSpacing.x2),
             Text(
@@ -405,6 +547,13 @@ final class _SocialPostCard extends StatelessWidget {
           Wrap(
             spacing: Planext4uSpacing.x1,
             children: [
+              if (onCollection != null)
+                IconButton(
+                  key: ValueKey('add-collection-${post.id}'),
+                  tooltip: 'Add to collection',
+                  onPressed: disabled ? null : onCollection,
+                  icon: const Icon(Icons.playlist_add),
+                ),
               TextButton.icon(
                 key: ValueKey('like-${post.id}'),
                 onPressed: !disabled && post.allowedActions.contains('LIKE')
@@ -441,11 +590,13 @@ final class SocialProfileScreen extends StatefulWidget {
   const SocialProfileScreen({
     required this.controller,
     required this.profileId,
+    this.onMessageRecipient,
     super.key,
   });
 
   final SocialController controller;
   final String profileId;
+  final Future<void> Function(SocialRecipientEntry)? onMessageRecipient;
 
   @override
   State<SocialProfileScreen> createState() => _SocialProfileScreenState();
@@ -521,129 +672,149 @@ class _SocialProfileScreenState extends State<SocialProfileScreen> {
     final profile = _profile;
     return Scaffold(
       appBar: AppBar(title: const Text('Socio profile')),
-      body: SafeArea(
-        child: profile == null
-            ? Center(
-                child: _failure == null
-                    ? const CircularProgressIndicator()
-                    : Planext4uStatePanel(
-                        state: Planext4uViewState.error,
-                        title: 'Profile unavailable',
-                        message:
-                            'It may be private, blocked or no longer active.',
-                        actionLabel: 'Retry',
-                        onAction: _load,
-                      ),
-              )
-            : ListView(
-                padding: const EdgeInsets.all(Planext4uSpacing.x5),
-                children: [
-                  Center(
-                    child: CircleAvatar(
-                      radius: 42,
-                      child: Text(
-                        profile.displayName.characters.first,
-                        style: Theme.of(context).textTheme.headlineMedium,
+      body: Planext4uReadingPane(
+        maxWidth: 760,
+        child: SafeArea(
+          child: profile == null
+              ? Center(
+                  child: _failure == null
+                      ? const CircularProgressIndicator()
+                      : Planext4uStatePanel(
+                          state: Planext4uViewState.error,
+                          title: 'Profile unavailable',
+                          message:
+                              'It may be private, blocked or no longer active.',
+                          actionLabel: 'Retry',
+                          onAction: _load,
+                        ),
+                )
+              : ListView(
+                  padding: const EdgeInsets.all(Planext4uSpacing.x5),
+                  children: [
+                    Center(
+                      child: SocialProfileAvatar(
+                        profileId: profile.id,
+                        avatarAssetId: profile.relationship == 'BLOCKED'
+                            ? ''
+                            : profile.avatarAssetId,
+                        reader: widget.controller.socialAvatars,
+                        label: profile.displayName,
+                        diameter: 84,
                       ),
                     ),
-                  ),
-                  const SizedBox(height: Planext4uSpacing.x3),
-                  Row(
-                    mainAxisAlignment: MainAxisAlignment.center,
-                    children: [
-                      Text(
-                        profile.displayName,
-                        style: Theme.of(context).textTheme.headlineSmall,
+                    const SizedBox(height: Planext4uSpacing.x3),
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.center,
+                      children: [
+                        Text(
+                          profile.displayName,
+                          style: Theme.of(context).textTheme.headlineSmall,
+                        ),
+                        if (profile.verified) ...[
+                          const SizedBox(width: 6),
+                          const Icon(
+                            Icons.verified,
+                            semanticLabel: 'Verified profile',
+                          ),
+                        ],
+                      ],
+                    ),
+                    Text('@${profile.handle}', textAlign: TextAlign.center),
+                    if (profile.isPrivate)
+                      const Chip(
+                        avatar: Icon(Icons.lock_outline, size: 18),
+                        label: Text('Private account'),
                       ),
-                      if (profile.verified) ...[
-                        const SizedBox(width: 6),
-                        const Icon(
-                          Icons.verified,
-                          semanticLabel: 'Verified profile',
+                    if (profile.bio.isNotEmpty) ...[
+                      const SizedBox(height: Planext4uSpacing.x3),
+                      Text(profile.bio, textAlign: TextAlign.center),
+                    ],
+                    const SizedBox(height: Planext4uSpacing.x4),
+                    Row(
+                      mainAxisAlignment: MainAxisAlignment.spaceEvenly,
+                      children: [
+                        _ProfileMetric(
+                          label: 'Followers',
+                          value: profile.followerCount,
+                        ),
+                        _ProfileMetric(
+                          label: 'Following',
+                          value: profile.followingCount,
+                        ),
+                        _ProfileMetric(
+                          label: 'Relationship',
+                          value: profile.relationship,
                         ),
                       ],
-                    ],
-                  ),
-                  Text('@${profile.handle}', textAlign: TextAlign.center),
-                  if (profile.isPrivate)
-                    const Chip(
-                      avatar: Icon(Icons.lock_outline, size: 18),
-                      label: Text('Private account'),
                     ),
-                  if (profile.bio.isNotEmpty) ...[
-                    const SizedBox(height: Planext4uSpacing.x3),
-                    Text(profile.bio, textAlign: TextAlign.center),
-                  ],
-                  const SizedBox(height: Planext4uSpacing.x4),
-                  Row(
-                    mainAxisAlignment: MainAxisAlignment.spaceEvenly,
-                    children: [
-                      _ProfileMetric(
-                        label: 'Followers',
-                        value: profile.followerCount,
-                      ),
-                      _ProfileMetric(
-                        label: 'Following',
-                        value: profile.followingCount,
-                      ),
-                      _ProfileMetric(
-                        label: 'Relationship',
-                        value: profile.relationship,
-                      ),
-                    ],
-                  ),
-                  const SizedBox(height: Planext4uSpacing.x4),
-                  if (_busy) const LinearProgressIndicator(),
-                  Wrap(
-                    alignment: WrapAlignment.center,
-                    spacing: Planext4uSpacing.x2,
-                    runSpacing: Planext4uSpacing.x2,
-                    children: [
-                      if (profile.allowedActions.contains('FOLLOW'))
-                        FilledButton.icon(
-                          key: const ValueKey('follow-profile'),
-                          onPressed: _busy ? null : _follow,
-                          icon: const Icon(Icons.person_add_alt_1),
-                          label: Text(
-                            profile.isPrivate ? 'Request to follow' : 'Follow',
+                    const SizedBox(height: Planext4uSpacing.x4),
+                    if (_busy) const LinearProgressIndicator(),
+                    Wrap(
+                      alignment: WrapAlignment.center,
+                      spacing: Planext4uSpacing.x2,
+                      runSpacing: Planext4uSpacing.x2,
+                      children: [
+                        if (widget.onMessageRecipient != null &&
+                            widget.controller.socialRecipients != null &&
+                            profile.relationship != 'SELF' &&
+                            profile.relationship != 'BLOCKED')
+                          SocialProfileMessageButton(
+                            remote: widget.controller.socialRecipients!,
+                            profileId: profile.id,
+                            authorityRevision:
+                                '${profile.relationship}:${profile.isPrivate}:${profile.followerCount}:${profile.followingCount}',
+                            onSelected: widget.onMessageRecipient!,
                           ),
-                        ),
-                      if (profile.allowedActions.contains('MUTE'))
-                        OutlinedButton.icon(
-                          key: const ValueKey('mute-profile'),
-                          onPressed: _busy ? null : () => _relationship('MUTE'),
-                          icon: const Icon(Icons.volume_off_outlined),
-                          label: const Text('Mute'),
-                        ),
-                      if (profile.allowedActions.contains('UNMUTE'))
-                        OutlinedButton.icon(
-                          onPressed: _busy
-                              ? null
-                              : () => _relationship('UNMUTE'),
-                          icon: const Icon(Icons.volume_up_outlined),
-                          label: const Text('Unmute'),
-                        ),
-                      if (profile.allowedActions.contains('BLOCK'))
-                        OutlinedButton.icon(
-                          key: const ValueKey('block-profile'),
-                          onPressed: _busy
-                              ? null
-                              : () => _relationship('BLOCK'),
-                          icon: const Icon(Icons.block),
-                          label: const Text('Block'),
-                        ),
-                      if (profile.allowedActions.contains('UNBLOCK'))
-                        OutlinedButton.icon(
-                          onPressed: _busy
-                              ? null
-                              : () => _relationship('UNBLOCK'),
-                          icon: const Icon(Icons.person_add_alt),
-                          label: const Text('Unblock'),
-                        ),
-                    ],
-                  ),
-                ],
-              ),
+                        if (profile.allowedActions.contains('FOLLOW'))
+                          FilledButton.icon(
+                            key: const ValueKey('follow-profile'),
+                            onPressed: _busy ? null : _follow,
+                            icon: const Icon(Icons.person_add_alt_1),
+                            label: Text(
+                              profile.isPrivate
+                                  ? 'Request to follow'
+                                  : 'Follow',
+                            ),
+                          ),
+                        if (profile.allowedActions.contains('MUTE'))
+                          OutlinedButton.icon(
+                            key: const ValueKey('mute-profile'),
+                            onPressed: _busy
+                                ? null
+                                : () => _relationship('MUTE'),
+                            icon: const Icon(Icons.volume_off_outlined),
+                            label: const Text('Mute'),
+                          ),
+                        if (profile.allowedActions.contains('UNMUTE'))
+                          OutlinedButton.icon(
+                            onPressed: _busy
+                                ? null
+                                : () => _relationship('UNMUTE'),
+                            icon: const Icon(Icons.volume_up_outlined),
+                            label: const Text('Unmute'),
+                          ),
+                        if (profile.allowedActions.contains('BLOCK'))
+                          OutlinedButton.icon(
+                            key: const ValueKey('block-profile'),
+                            onPressed: _busy
+                                ? null
+                                : () => _relationship('BLOCK'),
+                            icon: const Icon(Icons.block),
+                            label: const Text('Block'),
+                          ),
+                        if (profile.allowedActions.contains('UNBLOCK'))
+                          OutlinedButton.icon(
+                            onPressed: _busy
+                                ? null
+                                : () => _relationship('UNBLOCK'),
+                            icon: const Icon(Icons.person_add_alt),
+                            label: const Text('Unblock'),
+                          ),
+                      ],
+                    ),
+                  ],
+                ),
+        ),
       ),
     );
   }
@@ -713,83 +884,86 @@ class _SocialCommentsScreenState extends State<SocialCommentsScreen> {
     final state = widget.controller.state;
     return Scaffold(
       appBar: AppBar(title: const Text('Comments')),
-      body: SafeArea(
-        child: Column(
-          children: [
-            Expanded(
-              child: state.loading && state.comments.isEmpty
-                  ? const Center(child: CircularProgressIndicator())
-                  : state.comments.isEmpty
-                  ? const Planext4uStatePanel(
-                      state: Planext4uViewState.empty,
-                      title: 'No comments yet',
-                      message: 'Start a respectful conversation.',
-                    )
-                  : ListView.builder(
-                      key: const ValueKey('social-comments'),
-                      padding: const EdgeInsets.all(Planext4uSpacing.x3),
-                      itemCount: state.comments.length,
-                      itemBuilder: (context, index) {
-                        final comment = state.comments[index];
-                        return Padding(
-                          padding: EdgeInsets.only(
-                            left: comment.depth * Planext4uSpacing.x4,
-                          ),
-                          child: ListTile(
-                            leading: CircleAvatar(
-                              child: Text(
-                                comment.author.displayName.characters.first,
-                              ),
+      body: Planext4uReadingPane(
+        maxWidth: 720,
+        child: SafeArea(
+          child: Column(
+            children: [
+              Expanded(
+                child: state.loading && state.comments.isEmpty
+                    ? const Center(child: CircularProgressIndicator())
+                    : state.comments.isEmpty
+                    ? const Planext4uStatePanel(
+                        state: Planext4uViewState.empty,
+                        title: 'No comments yet',
+                        message: 'Start a respectful conversation.',
+                      )
+                    : ListView.builder(
+                        key: const ValueKey('social-comments'),
+                        padding: const EdgeInsets.all(Planext4uSpacing.x3),
+                        itemCount: state.comments.length,
+                        itemBuilder: (context, index) {
+                          final comment = state.comments[index];
+                          return Padding(
+                            padding: EdgeInsets.only(
+                              left: comment.depth * Planext4uSpacing.x4,
                             ),
-                            title: Text(comment.author.displayName),
-                            subtitle: Text(comment.body),
-                          ),
-                        );
-                      },
-                    ),
-            ),
-            if (state.message != null)
-              Semantics(
-                liveRegion: true,
-                child: Padding(
-                  padding: const EdgeInsets.symmetric(horizontal: 16),
-                  child: Text(state.message!),
+                            child: ListTile(
+                              leading: CircleAvatar(
+                                child: Text(
+                                  comment.author.displayName.characters.first,
+                                ),
+                              ),
+                              title: Text(comment.author.displayName),
+                              subtitle: Text(comment.body),
+                            ),
+                          );
+                        },
+                      ),
+              ),
+              if (state.message != null)
+                Semantics(
+                  liveRegion: true,
+                  child: Padding(
+                    padding: const EdgeInsets.symmetric(horizontal: 16),
+                    child: Text(state.message!),
+                  ),
                 ),
-              ),
-            Padding(
-              padding: const EdgeInsets.fromLTRB(
-                Planext4uSpacing.x3,
-                Planext4uSpacing.x2,
-                Planext4uSpacing.x3,
-                Planext4uSpacing.x3,
-              ),
-              child: Row(
-                children: [
-                  Expanded(
-                    child: TextField(
-                      key: const ValueKey('social-comment-body'),
-                      controller: _body,
-                      maxLength: 1000,
-                      minLines: 1,
-                      maxLines: 3,
-                      textInputAction: TextInputAction.send,
-                      onSubmitted: (_) => _submit(),
-                      decoration: const InputDecoration(
-                        hintText: 'Add a respectful comment',
-                        counterText: '',
+              Padding(
+                padding: const EdgeInsets.fromLTRB(
+                  Planext4uSpacing.x3,
+                  Planext4uSpacing.x2,
+                  Planext4uSpacing.x3,
+                  Planext4uSpacing.x3,
+                ),
+                child: Row(
+                  children: [
+                    Expanded(
+                      child: TextField(
+                        key: const ValueKey('social-comment-body'),
+                        controller: _body,
+                        maxLength: 1000,
+                        minLines: 1,
+                        maxLines: 3,
+                        textInputAction: TextInputAction.send,
+                        onSubmitted: (_) => _submit(),
+                        decoration: const InputDecoration(
+                          hintText: 'Add a respectful comment',
+                          counterText: '',
+                        ),
                       ),
                     ),
-                  ),
-                  IconButton.filled(
-                    key: const ValueKey('submit-social-comment'),
-                    tooltip: 'Post comment',
-                    onPressed: state.submitting ? null : _submit,
-                    icon: const Icon(Icons.send),
-                  ),
-                ],
+                    IconButton.filled(
+                      key: const ValueKey('submit-social-comment'),
+                      tooltip: 'Post comment',
+                      onPressed: state.submitting ? null : _submit,
+                      icon: const Icon(Icons.send),
+                    ),
+                  ],
+                ),
               ),
-            ),
-          ],
+            ],
+          ),
         ),
       ),
     );

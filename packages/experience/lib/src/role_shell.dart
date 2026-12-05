@@ -37,6 +37,33 @@ final class RoleDestination {
 typedef RoleDestinationBuilder =
     Widget Function(BuildContext context, RoleDestination destination);
 
+/// Lets workspace cards link to the same authorized destinations as the shell.
+final class RoleWorkspaceNavigation extends InheritedWidget {
+  const RoleWorkspaceNavigation({
+    required this.destinations,
+    required this.onSelect,
+    required super.child,
+    super.key,
+  });
+
+  final List<RoleDestination> destinations;
+  final ValueChanged<String> onSelect;
+
+  static VoidCallback? action(BuildContext context, String destinationId) {
+    final navigation = context
+        .dependOnInheritedWidgetOfExactType<RoleWorkspaceNavigation>();
+    if (navigation == null ||
+        !navigation.destinations.any((item) => item.id == destinationId)) {
+      return null;
+    }
+    return () => navigation.onSelect(destinationId);
+  }
+
+  @override
+  bool updateShouldNotify(RoleWorkspaceNavigation oldWidget) =>
+      destinations != oldWidget.destinations || onSelect != oldWidget.onSelect;
+}
+
 abstract final class RoleNavigationPolicy {
   static List<RoleDestination> destinations({
     required AppRole applicationRole,
@@ -172,11 +199,14 @@ final class AuthenticatedRoleShell extends StatefulWidget {
 }
 
 class _AuthenticatedRoleShellState extends State<AuthenticatedRoleShell> {
-  int _selected = 0;
+  String? _selectedId;
+
+  void _select(String id) => setState(() => _selectedId = id);
 
   @override
   Widget build(BuildContext context) {
     final strings = Planext4uLocalizations.of(context);
+    final theme = Theme.of(context);
     final destinations = RoleNavigationPolicy.destinations(
       applicationRole: widget.applicationRole,
       grantedRoles: widget.grantedRoles,
@@ -209,41 +239,89 @@ class _AuthenticatedRoleShellState extends State<AuthenticatedRoleShell> {
         ),
       );
     }
-    if (_selected >= destinations.length) _selected = 0;
+    final destination = destinations.firstWhere(
+      (item) => item.id == _selectedId,
+      orElse: () => destinations.first,
+    );
+    final selectedIndex = destinations.indexOf(destination);
     return LayoutBuilder(
       builder: (context, constraints) {
-        final destination = destinations[_selected];
         final destinationLabel = strings.destinationLabel(destination.id);
         final roleLabel = strings.roleLabel(widget.applicationRole.name);
-        final useNavigationRail = constraints.maxWidth >= 840;
+        final useNavigationRail =
+            destinations.length > 1 && constraints.maxWidth >= 840;
         final useNavigationDrawer =
             !useNavigationRail && destinations.length > 5;
+        final primaryDestinations = useNavigationDrawer
+            ? destinations
+                  .where(
+                    (item) => const {
+                      'overview',
+                      'orders',
+                      'catalog',
+                      'bookings',
+                    }.contains(item.id),
+                  )
+                  .take(4)
+                  .toList(growable: false)
+            : destinations;
+        final primaryIndex = primaryDestinations.indexOf(destination);
         final textScale = MediaQuery.textScalerOf(context).scale(1);
-        final content = Center(
-          child: ConstrainedBox(
-            constraints: const BoxConstraints(maxWidth: 720),
-            child:
-                widget.destinationBuilder?.call(context, destination) ??
-                Planext4uStatePanel(
-                  state: Planext4uViewState.empty,
-                  title: destinationLabel,
-                  message:
-                      '$roleLabel ${destinationLabel.toLowerCase()} '
-                      'is permission-verified and ready for its domain workflow.',
-                ),
-          ),
+        final content = Planext4uReadingPane(
+          maxWidth: 800,
+          child:
+              widget.destinationBuilder?.call(context, destination) ??
+              Planext4uStatePanel(
+                state: Planext4uViewState.empty,
+                title: destinationLabel,
+                message:
+                    '$roleLabel ${destinationLabel.toLowerCase()} '
+                    'is permission-verified and ready for its domain workflow.',
+              ),
         );
         return Scaffold(
           appBar: AppBar(
-            title: Text(
-              useNavigationDrawer
-                  ? textScale >= 1.8
-                        ? destinationLabel
-                        : '$roleLabel • $destinationLabel'
-                  : 'Planext4u $roleLabel',
+            automaticallyImplyLeading: false,
+            toolbarHeight: 64 * textScale.clamp(1.0, 1.7),
+            title: Row(
+              children: [
+                Planext4uIconTile(
+                  widget.applicationRole == AppRole.vendor
+                      ? Icons.storefront_rounded
+                      : Icons.two_wheeler_rounded,
+                  size: 38,
+                  background: theme.colorScheme.primary,
+                  foreground: theme.colorScheme.onPrimary,
+                ),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(
+                        'Planext4u $roleLabel',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: theme.textTheme.labelSmall?.copyWith(
+                          color: theme.colorScheme.onSurfaceVariant,
+                        ),
+                      ),
+                      Text(
+                        destinationLabel,
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: theme.textTheme.titleLarge?.copyWith(
+                          fontWeight: FontWeight.w800,
+                        ),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
             ),
             actions: [
-              if (constraints.maxWidth >= 480)
+              if (constraints.maxWidth >= 600)
                 Semantics(
                   label: 'Build environment: ${widget.environmentLabel}',
                   child: Padding(
@@ -253,7 +331,9 @@ class _AuthenticatedRoleShellState extends State<AuthenticatedRoleShell> {
                     child: Center(
                       child: Text(
                         widget.environmentLabel.toUpperCase(),
-                        style: Theme.of(context).textTheme.labelSmall,
+                        style: theme.textTheme.labelSmall?.copyWith(
+                          color: theme.colorScheme.onSurfaceVariant,
+                        ),
                       ),
                     ),
                   ),
@@ -292,15 +372,27 @@ class _AuthenticatedRoleShellState extends State<AuthenticatedRoleShell> {
                           index++
                         )
                           ListTile(
-                            selected: index == _selected,
+                            selected: index == selectedIndex,
+                            contentPadding:
+                                const EdgeInsetsDirectional.fromSTEB(
+                                  16,
+                                  2,
+                                  12,
+                                  2,
+                                ),
                             leading: Icon(destinations[index].icon),
                             title: Text(
                               strings.destinationLabel(destinations[index].id),
                               maxLines: 2,
                               overflow: TextOverflow.ellipsis,
                             ),
+                            trailing: Icon(
+                              index == selectedIndex
+                                  ? Icons.check_rounded
+                                  : Icons.chevron_right_rounded,
+                            ),
                             onTap: () {
-                              setState(() => _selected = index);
+                              _select(destinations[index].id);
                               Navigator.of(context).pop();
                             },
                           ),
@@ -314,10 +406,11 @@ class _AuthenticatedRoleShellState extends State<AuthenticatedRoleShell> {
               children: [
                 if (useNavigationRail)
                   NavigationRail(
+                    scrollable: true,
                     extended: constraints.maxWidth >= 1100,
-                    selectedIndex: _selected,
+                    selectedIndex: selectedIndex,
                     onDestinationSelected: (index) =>
-                        setState(() => _selected = index),
+                        _select(destinations[index].id),
                     destinations: [
                       for (final item in destinations)
                         NavigationRailDestination(
@@ -326,29 +419,44 @@ class _AuthenticatedRoleShellState extends State<AuthenticatedRoleShell> {
                         ),
                     ],
                   ),
-                Expanded(child: content),
+                if (useNavigationRail) const VerticalDivider(width: 1),
+                Expanded(
+                  child: RoleWorkspaceNavigation(
+                    destinations: destinations,
+                    onSelect: _select,
+                    child: content,
+                  ),
+                ),
               ],
             ),
           ),
-          bottomNavigationBar: useNavigationRail || useNavigationDrawer
+          bottomNavigationBar: useNavigationRail || destinations.length == 1
               ? null
-              : NavigationBar(
-                  height: textScale >= 1.8
-                      ? 112
-                      : (textScale > 1.15 ? 96 : null),
-                  labelBehavior: textScale >= 1.8
-                      ? NavigationDestinationLabelBehavior.onlyShowSelected
-                      : NavigationDestinationLabelBehavior.alwaysShow,
-                  selectedIndex: _selected,
-                  onDestinationSelected: (index) =>
-                      setState(() => _selected = index),
-                  destinations: [
-                    for (final item in destinations)
-                      NavigationDestination(
-                        icon: Icon(item.icon),
-                        label: strings.destinationLabel(item.id),
-                      ),
-                  ],
+              : Builder(
+                  builder: (navigationContext) => Planext4uNavigationBar(
+                    selectedIndex: primaryIndex < 0
+                        ? primaryDestinations.length
+                        : primaryIndex,
+                    onDestinationSelected: (index) {
+                      if (index == primaryDestinations.length) {
+                        Scaffold.of(navigationContext).openDrawer();
+                      } else {
+                        _select(primaryDestinations[index].id);
+                      }
+                    },
+                    destinations: [
+                      for (final item in primaryDestinations)
+                        NavigationDestination(
+                          icon: Icon(item.icon),
+                          label: strings.destinationLabel(item.id),
+                        ),
+                      if (useNavigationDrawer)
+                        NavigationDestination(
+                          icon: const Icon(Icons.more_horiz),
+                          label: strings.workspace,
+                        ),
+                    ],
+                  ),
                 ),
         );
       },

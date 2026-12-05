@@ -8,101 +8,102 @@ import 'package:planext4u_rider/main.dart';
 void main() {
   IntegrationTestWidgetsFlutterBinding.ensureInitialized();
 
-  testWidgets(
-    'MOB-E2E-007 rider duty concurrent offer offline recovery POD and earnings',
-    (tester) async {
-      final remote = _RiderJourneyRemote();
-      final commands = MemoryRiderCommandStore();
-      final controller = RiderOperationsController(
-        remote,
-        commandStore: commands,
-      );
-      await controller.load();
-      await controller.startDuty();
-      final offer = controller.state.offers.single;
-      await controller.accept(offer);
-      expect(controller.state.tasks.single.status, 'ASSIGNED');
-      await expectLater(
-        remote.accept(offer),
-        throwsA(isA<ApiConflictFailure>()),
-      );
+  testWidgets('MOB-E2E-007 rider duty offer pickup recovery POD and earnings', (
+    tester,
+  ) async {
+    final remote = _RiderJourneyRemote();
+    final intents = MemoryRiderPickupIntentStore();
+    final controller = RiderOperationsController(
+      remote,
+      pickupIntents: intents,
+    );
+    await controller.load();
+    await controller.startDuty();
+    final offer = controller.state.offers.single;
+    await controller.accept(offer);
+    expect(controller.state.tasks.single.status, 'ASSIGNED');
+    await expectLater(remote.accept(offer), throwsA(isA<ApiConflictFailure>()));
 
-      final assigned = controller.state.tasks.single;
-      await controller.pickup(assigned);
-      expect(controller.state.pendingCommands, 1);
-      expect((await commands.pending()).single.deviceSequence, 1);
-      await controller.recoverOffline();
-      expect(controller.state.pendingCommands, 0);
-      final pickedUp = controller.state.tasks.single;
-      expect(pickedUp.status, 'PICKED_UP');
-      await controller.complete(
-        pickedUp,
-        otp: '135790',
-        blurredPhotoAssetId: 'asset-blurred-pod-e2e-007',
-      );
-      expect(controller.state.tasks.single.status, 'DELIVERED');
-      await controller.openChat(pickedUp.orderId);
-      await controller.sendMessage('Please call +91 98765 43210');
-      expect(controller.state.conversation?.messages.single.redacted, isTrue);
-      expect(
-        controller.state.conversation?.messages.single.body,
-        '[contact redacted]',
-      );
-      await controller.loadSettlements();
+    final assigned = controller.state.tasks.single;
+    await controller.pickup(assigned);
+    expect(controller.state.pendingCommands, 1);
+    final pending = (await intents.pending()).single;
+    expect(pending.taskId, assigned.id);
+    expect(pending.revision, assigned.revision);
+    await controller.recoverOffline();
+    expect(controller.state.pendingCommands, 0);
+    expect(await intents.pending(), isEmpty);
+    final pickedUp = controller.state.tasks.single;
+    expect(pickedUp.status, 'PICKED_UP');
+    await controller.complete(
+      pickedUp,
+      otp: '135790',
+      blurredPhotoAssetId: 'asset-blurred-pod-e2e-007',
+    );
+    expect(controller.state.tasks.single.status, 'DELIVERED');
+    await controller.openChat(pickedUp.orderId);
+    await controller.sendMessage('Please call +91 98765 43210');
+    expect(controller.state.conversation?.messages.single.redacted, isTrue);
+    expect(
+      controller.state.conversation?.messages.single.body,
+      '[contact redacted]',
+    );
+    await controller.loadSettlements();
 
-      await tester.pumpWidget(
-        RiderApp(
-          config: AppConfig.parse(
-            rawEnvironment: 'development',
-            rawApiBaseUrl: 'http://10.0.2.2:8080',
-          ),
-          controller: controller,
+    await tester.pumpWidget(
+      RiderApp(
+        config: AppConfig.parse(
+          rawEnvironment: 'development',
+          rawApiBaseUrl: 'http://10.0.2.2:8080',
         ),
-      );
-      await tester.pumpAndSettle();
-      await tester.tap(find.text('Tasks'));
-      await tester.pumpAndSettle();
-      expect(find.textContaining('DELIVERED'), findsOneWidget);
-      expect(find.text('Delivery evidence verified'), findsOneWidget);
-      await tester.tap(find.text('Earnings'));
-      await tester.pumpAndSettle();
-      expect(find.text('₹70.56'), findsWidgets);
-      expect(find.textContaining('rider-commission-v1'), findsOneWidget);
-      expect(
-        remote.evidence,
-        containsAllInOrder([
-          'profile',
-          'duty_start',
-          'offers',
-          'tasks',
-          'atomic_accept_winner',
-          'atomic_accept_conflict',
-          'pickup_offline',
-          'ordered_recovery',
-          'offers',
-          'tasks',
-          'pod_photo_otp',
-          'chat_open',
-          'chat_redaction',
-          'chat_open',
-          'ledger_reconciled',
-          'payout_status',
-        ]),
-      );
-    },
-  );
+        controller: controller,
+      ),
+    );
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Tasks'));
+    await tester.pumpAndSettle();
+    expect(find.text('Food · Delivered'), findsOneWidget);
+    expect(find.text('Delivery evidence verified'), findsOneWidget);
+    await tester.tap(find.text('Earnings'));
+    await tester.pumpAndSettle();
+    expect(find.text('₹70.56'), findsWidgets);
+    expect(
+      controller.state.ledger.single.calculationVersion,
+      'rider-commission-v1',
+    );
+    expect(
+      remote.evidence,
+      containsAllInOrder([
+        'profile',
+        'duty_start',
+        'offers',
+        'tasks',
+        'atomic_accept_winner',
+        'atomic_accept_conflict',
+        'pickup_response_lost',
+        'tasks',
+        'pickup_original_request_replayed',
+        'pod_photo_otp',
+        'chat_open',
+        'chat_redaction',
+        'chat_open',
+        'ledger_reconciled',
+        'payout_status',
+      ]),
+    );
+  });
 }
 
 final class _RiderJourneyRemote implements RiderOperationsRemote {
   final evidence = <String>[];
   var _accepted = false;
-  var _pickupOffline = true;
+  RiderPickupIntent? _committedPickup;
   var _status = 'OFFERED';
   var _revision = 1;
   final List<ChatMessageRecord> _messages = [];
 
   RiderTask get task => RiderTask(
-    id: 'delivery-e2e-007',
+    id: '86587fe2-5193-440c-9469-9f1b11c334fe',
     revision: _revision,
     orderId: 'food-order-e2e-005',
     orderType: 'FOOD',
@@ -115,7 +116,7 @@ final class _RiderJourneyRemote implements RiderOperationsRemote {
     allowedActions: switch (_status) {
       'OFFERED' => const {'ACCEPT'},
       'ASSIGNED' => const {'NAVIGATE_PICKUP', 'MARK_PICKED_UP'},
-      'PICKED_UP' => const {'COMPLETE'},
+      'PICKED_UP' => const {'NAVIGATE_DROPOFF', 'COMPLETE_DELIVERY'},
       _ => const {},
     },
     podAssetId: _status == 'DELIVERED' ? 'asset-blurred-pod-e2e-007' : '',
@@ -184,29 +185,24 @@ final class _RiderJourneyRemote implements RiderOperationsRemote {
   }
 
   @override
-  Future<RiderTask> pickup(RiderTask value) async {
-    if (_pickupOffline) {
-      _pickupOffline = false;
-      evidence.add('pickup_offline');
+  Future<RiderTask> pickupWithIntent(
+    RiderPickupIntent intent,
+    ApiCancellationToken cancellation,
+  ) async {
+    final original = _committedPickup;
+    if (original == null) {
+      expect(intent.taskId, task.id);
+      expect(intent.revision, _revision);
+      _committedPickup = intent;
+      _status = 'PICKED_UP';
+      _revision++;
+      evidence.add('pickup_response_lost');
       throw const ApiTransportFailure(correlationId: 'e2e-007-offline');
     }
-    _status = 'PICKED_UP';
-    _revision++;
+    expect(intent.idempotencyKey, original.idempotencyKey);
+    expect(intent.revision, original.revision);
+    evidence.add('pickup_original_request_replayed');
     return task;
-  }
-
-  @override
-  Future<List<Map<String, Object?>>> recover(
-    List<RiderOfflineCommand> commands,
-  ) async {
-    expect(commands.map((value) => value.deviceSequence), orderedEquals([1]));
-    evidence.add('ordered_recovery');
-    _status = 'PICKED_UP';
-    _revision++;
-    return [
-      for (final command in commands)
-        {'command_id': command.commandId, 'status': 'APPLIED'},
-    ];
   }
 
   @override

@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:planext4u_api_client/planext4u_api_client.dart';
 import 'package:planext4u_core/planext4u_core.dart';
 import 'package:planext4u_design_system/planext4u_design_system.dart';
+import 'package:planext4u_storage/planext4u_storage.dart';
 
 import 'localization.dart';
 
@@ -452,6 +453,19 @@ abstract interface class BootstrapCache {
   Future<void> write(BootstrapConfig value);
 }
 
+final class ScopedBootstrapCache implements BootstrapCache {
+  const ScopedBootstrapCache(this.records);
+  final ScopedConfigurationCache records;
+  @override
+  Future<BootstrapConfig?> read() async {
+    final value = await records.read();
+    return value == null ? null : BootstrapConfig.fromJson(value);
+  }
+
+  @override
+  Future<void> write(BootstrapConfig value) => records.write(value.toJson());
+}
+
 final class MemoryBootstrapCache implements BootstrapCache {
   BootstrapConfig? value;
   @override
@@ -477,7 +491,10 @@ final class BootstrapController extends ChangeNotifier {
     required MobilePlatform platform,
     required String appVersion,
     required String locale,
+    BootstrapCache Function(String locale)? cacheForLocale,
   }) : _remote = remote,
+       _cacheForLocale = cacheForLocale,
+       _initialLocale = locale,
        _cache = cache,
        _platform = platform,
        _appVersion = appVersion,
@@ -489,42 +506,137 @@ final class BootstrapController extends ChangeNotifier {
 
   final BootstrapRemote _remote;
   final BootstrapCache _cache;
+  final String _initialLocale;
+  final _languageCaches = <String, BootstrapCache>{};
   final MobilePlatform _platform;
   final String _appVersion;
-  final String _locale;
+  String _locale;
+  final BootstrapCache Function(String locale)? _cacheForLocale;
+  String get requestedLocale => _locale;
+  bool get languageFallback => _state.config.locale != _locale;
+
+  Future<void> setLocale(String locale) async {
+    if (_disposed || _locale == locale) return;
+    if (!isPlanext4uLocaleCode(locale)) {
+      throw const FormatException('Bootstrap locale is unsupported.');
+    }
+    _locale = locale;
+    await _load(localeOnly: true);
+  }
+
+  bool _refreshingLocale = false;
+  bool get refreshingLocale => _refreshingLocale;
   BootstrapState _state;
 
   BootstrapState get state => _state;
 
-  Future<void> load() async {
+  Future<void> load() => _load(localeOnly: false);
+
+  Future<void> _load({required bool localeOnly}) async {
+    if (_disposed) return;
+    final epoch = ++_loadEpoch;
+    final locale = _locale;
+    final cache =
+        _cacheForLocale?.call(locale) ??
+        (locale == _initialLocale
+            ? _cache
+            : _languageCaches.putIfAbsent(locale, MemoryBootstrapCache.new));
+    final previous = _state.config;
+    final retainPresentation =
+        localeOnly &&
+        previous.revision > 0 &&
+        _state.status != BootstrapStatus.loading &&
+        _state.status != BootstrapStatus.failure;
+    _refreshingLocale = retainPresentation;
     _set(
-      BootstrapState(status: BootstrapStatus.loading, config: _state.config),
+      BootstrapState(
+        status: retainPresentation ? _state.status : BootstrapStatus.loading,
+        config: previous,
+      ),
     );
     try {
       final config = await _remote.fetch(
         platform: _platform,
         appVersion: _appVersion,
-        locale: _locale,
+        locale: locale,
       );
-      await _cache.write(config);
+      if (_disposed || epoch != _loadEpoch) return;
+      // Publish fresh authority before cache I/O, particularly while a locale
+      // refresh retains its mounted child. Newly blocking gates apply at once.
+      _refreshingLocale = false;
       _set(BootstrapState(status: BootstrapStatus.ready, config: config));
+      if (_disposed || epoch != _loadEpoch) return;
+      try {
+        await cache.write(config);
+      } catch (_) {
+        // A cache outage cannot replace fresh server gates with older ones.
+      }
     } catch (_) {
-      final cached = await _cache.read();
+      if (_disposed || epoch != _loadEpoch) return;
+      BootstrapConfig? cached;
+      try {
+        cached = await cache.read();
+      } catch (_) {
+        // Cache failures cannot weaken the last known scope-owned gates.
+      }
+      final fallback = _conservativeBootstrapFallback(previous, cached);
+      if (_disposed || epoch != _loadEpoch) return;
+      _refreshingLocale = false;
       _set(
         BootstrapState(
-          status: cached == null
+          status: fallback == null
               ? BootstrapStatus.failure
               : BootstrapStatus.offline,
-          config: cached ?? BootstrapConfig.safeOffline(),
+          config: fallback ?? BootstrapConfig.safeOffline(),
         ),
       );
     }
   }
 
   void _set(BootstrapState value) {
+    if (_disposed) return;
     _state = value;
     notifyListeners();
   }
+
+  bool _disposed = false;
+  int _loadEpoch = 0;
+  @override
+  void dispose() {
+    _disposed = true;
+    _loadEpoch++;
+    super.dispose();
+  }
+}
+
+// Maintenance depends on server time and can change at the same revision.
+// On outage, neither same-scope candidate may remove a known blocking gate.
+// Successful server responses remain authoritative and are used unchanged.
+BootstrapConfig? _conservativeBootstrapFallback(
+  BootstrapConfig previous,
+  BootstrapConfig? cached,
+) {
+  if (cached == null) return previous.revision > 0 ? previous : null;
+  if (previous.revision > cached.revision) return previous;
+  if (cached.revision > previous.revision || previous.revision == 0) {
+    return cached;
+  }
+  final gate = previous.updateGate.index > cached.updateGate.index
+      ? previous.updateGate
+      : cached.updateGate;
+  final maintenance = previous.maintenance || cached.maintenance;
+  final maintenanceSource = cached.maintenance ? cached : previous;
+  return BootstrapConfig.fromJson({
+    ...cached.toJson(),
+    'maintenance': maintenance,
+    'maintenance_text': maintenance ? maintenanceSource.maintenanceText : '',
+    'maintenance_until': maintenanceSource.maintenanceUntil?.toIso8601String(),
+    'update_gate': switch (gate) {
+      UpdateGate.none => 'NONE',
+      UpdateGate.optional => 'OPTIONAL',
+      UpdateGate.required => 'REQUIRED',
+    },
+  });
 }
 
 final class BootstrapGateView extends StatelessWidget {

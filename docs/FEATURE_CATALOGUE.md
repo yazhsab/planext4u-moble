@@ -1,5 +1,10 @@
 # Feature catalogue
 
+The delivery scope is **India**, using **IN / INR**, Indian PIN-code service
+areas and **Asia/Kolkata / IST** for financial displays. Review all retained
+features against this scope. International examples in source specifications
+and isolation tests do not expand the agreed launch scope.
+
 Nothing in this catalogue may be removed without a recorded product decision. Phase 1 converts every line into uniquely identified, testable requirements.
 
 | Domain | Retained capabilities |
@@ -23,4 +28,4 @@ Nothing in this catalogue may be removed without a recorded product decision. Ph
 
 ## Conflict retained as configuration
 
-The updated BRD describes a points-only economy while the PRD/FRD describes points combined with Razorpay/Paystack/COD. The new platform will support administrator-controlled `POINTS_ONLY` and `HYBRID_PAYMENT` modes by country/tenant until product selects the launch policy. This preserves both requirements without hard-coding a contradiction.
+The updated BRD describes a points-only economy while the PRD/FRD describes points combined with hosted payments and COD. The India product retains administrator-controlled `POINTS_ONLY` and `HYBRID_PAYMENT` modes with separately governed money and reward-points balances. Hosted bank verification and financial execution require independently validated India provider configuration. Provider abstractions and foreign-country isolation tests do not establish another market's launch requirements.

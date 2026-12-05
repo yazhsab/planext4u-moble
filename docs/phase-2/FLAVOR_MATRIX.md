@@ -49,8 +49,11 @@ flutter build ios \
   --dart-define=APP_ENV=staging
 ```
 
-Only the allow-listed public keys `APP_ENV`, `API_BASE_URL`, `WEB_BASE_URL` and
-`DEEP_LINK_HOST` may be supplied. Tokens, API keys, provider configuration,
+Only the allow-listed public keys `APP_ENV`, `API_BASE_URL`, `WEB_BASE_URL`,
+`DEEP_LINK_HOST` and `APP_COUNTRY` may be supplied. This product targets India:
+`APP_COUNTRY` defaults to `IN`, and every environment rejects other values.
+All three apps use India for identity exchange; restored sessions must match
+that country. Product transactions use `INR`. Tokens, API keys, provider configuration,
 client secrets and signing credentials are recoverable from app binaries and
 must use platform secret/configuration systems instead.
 

@@ -45,7 +45,12 @@ void main() {
       'description': 'Rider requested urgent safety assistance',
       'priority': 'CRITICAL',
       'location_consent': true,
-      'location': {'latitude': 13.08, 'longitude': 80.27, 'accuracy_m': 8.0},
+      'location': {
+        'latitude': 13.08,
+        'longitude': 80.27,
+        'accuracy_m': 8.0,
+        'captured_at': location.capturedAt.toIso8601String(),
+      },
     });
     expect(jsonDecode(utf8.decode(transport.requests.last.body!)), {
       'consent': false,
@@ -58,11 +63,11 @@ void main() {
     () async {
       final remote = _EmergencyRemote();
       final tracker = _EmergencyTracker();
-      final store = MemoryRiderCommandStore();
+      final store = MemoryRiderPickupIntentStore();
       final controller = RiderOperationsController(
         remote,
         locationTracker: tracker,
-        commandStore: store,
+        pickupIntents: store,
       );
       await controller.load();
       await tracker.emit(
@@ -177,6 +182,66 @@ void main() {
     expect(find.text('Stop location sharing'), findsOneWidget);
     controller.dispose();
   });
+  testWidgets('an open Rider SOS dialog cannot submit under a new account', (
+    tester,
+  ) async {
+    final first = _EmergencyRemote(), second = _EmergencyRemote();
+    final firstTracker = _EmergencyTracker(),
+        secondTracker = _EmergencyTracker();
+    final owner = RiderOperationsController(
+      first,
+      locationTracker: firstTracker,
+    );
+    final nextOwner = RiderOperationsController(
+      second,
+      locationTracker: secondTracker,
+    );
+    addTearDown(owner.dispose);
+    addTearDown(nextOwner.dispose);
+    await owner.load();
+    await nextOwner.load();
+    for (final tracker in [firstTracker, secondTracker]) {
+      await tracker.emit(
+        RiderTrackedPosition(
+          latitude: 13.08,
+          longitude: 80.27,
+          accuracyMeters: 8,
+          capturedAt: DateTime.now().toUtc(),
+        ),
+      );
+    }
+    Widget screen(RiderOperationsController controller) => MaterialApp(
+      home: Scaffold(
+        body: RiderOperationsView(
+          controller: controller,
+          destination: const RoleDestination(
+            id: 'emergency',
+            label: 'Emergency',
+            icon: Icons.emergency_outlined,
+            capability: RoleCapability.riderEmergency,
+          ),
+        ),
+      ),
+    );
+    await tester.pumpWidget(screen(owner));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('create-rider-emergency')));
+    await tester.pumpAndSettle();
+    final consent = find.byKey(const ValueKey('rider-emergency-consent'));
+    await tester.ensureVisible(consent);
+    await tester.pumpAndSettle();
+    await tester.tap(consent);
+    await tester.pumpAndSettle();
+    await tester.pumpWidget(screen(nextOwner));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('confirm-rider-emergency')));
+    await tester.pumpAndSettle();
+    expect(owner.state.emergencyIncident, isNull);
+    expect(nextOwner.state.emergencyIncident, isNull);
+    expect(first.created, 0);
+    expect(second.created, 0);
+    expect(tester.takeException(), isNull);
+  });
 }
 
 final class _StaticAuthSession implements ApiAuthSession {
@@ -240,7 +305,10 @@ final class _EmergencyRemote implements RiderOperationsRemote {
   );
 
   @override
-  Future<void> updateLocation(RiderLocationCommand command) async {}
+  Future<void> updateLocation(
+    String dutyId,
+    RiderLocationCommand command,
+  ) async {}
 
   @override
   Future<EmergencyAssistance> createEmergencyIncident({

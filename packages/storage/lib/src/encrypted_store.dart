@@ -100,7 +100,8 @@ final class FileBinaryRecordStore implements BinaryRecordStore {
     final file = await _file(key);
     final temporary = File('${file.path}.pending');
     await temporary.writeAsBytes(value, flush: true);
-    if (await file.exists()) await file.delete();
+    // Renaming over the existing file keeps the previous durable record present
+    // until replacement. Deleting it first creates a crash window for journals.
     await temporary.rename(file.path);
   }
 
@@ -229,8 +230,9 @@ final class EncryptedRecordStore {
 
   Future<CacheRead<T>> get<T>(
     String key,
-    T Function(Object? value) decode,
-  ) async {
+    T Function(Object? value) decode, {
+    bool retainUnreadable = false,
+  }) async {
     _validateKey(key);
     final envelopeBytes = await _records.read(key);
     if (envelopeBytes == null) {
@@ -259,7 +261,7 @@ final class EncryptedRecordStore {
       final staleUntil = DateTime.parse(decoded['stale_until']! as String);
       final now = _clock().toUtc();
       if (!staleUntil.isAfter(now)) {
-        await _records.delete(key);
+        if (!retainUnreadable) await _records.delete(key);
         return const CacheRead(freshness: CacheFreshness.expired);
       }
       return CacheRead(
@@ -269,7 +271,9 @@ final class EncryptedRecordStore {
         value: decode(decoded['value']),
       );
     } catch (_) {
-      await _records.delete(key);
+      // Financial journals must keep an unreadable record across process
+      // restarts so an unknown purchase cannot become a fresh authorization.
+      if (!retainUnreadable) await _records.delete(key);
       return const CacheRead(freshness: CacheFreshness.corrupt);
     }
   }
@@ -277,8 +281,13 @@ final class EncryptedRecordStore {
   Future<void> delete(String key) => _records.delete(key);
 
   Future<void> purge({bool destroyKey = false}) async {
-    await _records.clear();
-    if (destroyKey) await _keys.destroy();
+    try {
+      await _records.clear();
+    } finally {
+      // Explicit cryptographic erasure must still be attempted if removing
+      // ciphertext fails. Keep reporting either failure to the caller.
+      if (destroyKey) await _keys.destroy();
+    }
   }
 
   List<int> _associatedData(String key) =>

@@ -21,6 +21,13 @@ dev_dependencies:
 
 flutter:
   uses-material-design: true
+  assets:
+    - assets/images/marketplace_atlas_v1.png
+    - assets/images/storefront-market-tote-v1.jpg
+    - assets/images/storefront-kitchen-v1.jpg
+    - assets/images/nearby-market-v1.jpg
+    - assets/images/nearby-kitchens-v1.jpg
+    - assets/images/neighbourhood-market-v1.jpg
   fonts:
     - family: Plus Jakarta Sans
       fonts:

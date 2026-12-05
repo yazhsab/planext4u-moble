@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 
+import 'page_layout.dart';
 import 'tokens.dart';
 
 enum Planext4uButtonKind { primary, secondary, tertiary, destructive }
@@ -142,7 +143,9 @@ class Planext4uStatusPill extends StatelessWidget {
         decoration: BoxDecoration(
           color: color.withValues(alpha: isDark ? 0.24 : 0.12),
           borderRadius: BorderRadius.circular(Planext4uRadii.pill),
-          border: Border.all(color: color),
+          border: Border.all(
+            color: color.withValues(alpha: isDark ? .52 : .32),
+          ),
         ),
         child: LayoutBuilder(
           builder: (context, constraints) {
@@ -150,8 +153,6 @@ class Planext4uStatusPill extends StatelessWidget {
                 constraints.hasBoundedWidth && constraints.maxWidth < 96;
             final text = Text(
               label,
-              maxLines: 1,
-              overflow: TextOverflow.ellipsis,
               style: theme.textTheme.labelMedium?.copyWith(
                 color: theme.colorScheme.onSurface,
                 fontWeight: FontWeight.w700,
@@ -188,17 +189,21 @@ class Planext4uSectionCard extends StatelessWidget {
     required this.title,
     required this.child,
     this.subtitle,
+    this.icon,
     this.trailing,
     super.key,
   });
 
   final String title;
   final String? subtitle;
+  final IconData? icon;
   final Widget child;
   final Widget? trailing;
 
   @override
   Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
     return Card(
       child: Padding(
         padding: const EdgeInsets.all(Planext4uSpacing.x4),
@@ -206,19 +211,28 @@ class Planext4uSectionCard extends StatelessWidget {
           crossAxisAlignment: CrossAxisAlignment.start,
           children: [
             Row(
-              crossAxisAlignment: CrossAxisAlignment.start,
+              crossAxisAlignment: CrossAxisAlignment.center,
               children: [
+                if (icon case final glyph?) ...[
+                  Planext4uIconTile(glyph, size: 32),
+                  const SizedBox(width: Planext4uSpacing.x2),
+                ],
                 Expanded(
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
                     children: [
-                      Text(
-                        title,
-                        style: Theme.of(context).textTheme.titleMedium,
+                      Semantics(
+                        header: true,
+                        child: Text(title, style: theme.textTheme.titleMedium),
                       ),
                       if (subtitle != null) ...[
                         const SizedBox(height: Planext4uSpacing.x1),
-                        Text(subtitle!),
+                        Text(
+                          subtitle!,
+                          style: theme.textTheme.bodyMedium?.copyWith(
+                            color: colors.onSurfaceVariant,
+                          ),
+                        ),
                       ],
                     ],
                   ),
@@ -226,7 +240,7 @@ class Planext4uSectionCard extends StatelessWidget {
                 ?trailing,
               ],
             ),
-            const SizedBox(height: Planext4uSpacing.x4),
+            const SizedBox(height: Planext4uSpacing.x3),
             child,
           ],
         ),
@@ -250,25 +264,45 @@ class Planext4uSectionHeader extends StatelessWidget {
   final VoidCallback? onAction;
 
   @override
-  Widget build(BuildContext context) => Row(
-    crossAxisAlignment: CrossAxisAlignment.start,
-    children: [
-      Expanded(
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.start,
-          children: [
-            Text(title, style: Theme.of(context).textTheme.titleLarge),
-            if (subtitle?.isNotEmpty == true) ...[
-              const SizedBox(height: Planext4uSpacing.x1),
-              Text(subtitle!, style: Theme.of(context).textTheme.bodyMedium),
-            ],
-          ],
+  Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final heading = Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Semantics(
+          header: true,
+          child: Text(title, style: theme.textTheme.titleLarge),
         ),
-      ),
-      if (actionLabel?.isNotEmpty == true)
-        TextButton(onPressed: onAction, child: Text(actionLabel!)),
-    ],
-  );
+        if (subtitle?.isNotEmpty == true) ...[
+          const SizedBox(height: Planext4uSpacing.x1),
+          Text(
+            subtitle!,
+            style: theme.textTheme.bodyMedium?.copyWith(
+              color: theme.colorScheme.onSurfaceVariant,
+            ),
+          ),
+        ],
+      ],
+    );
+    if (actionLabel?.isNotEmpty != true) return heading;
+    final action = TextButton(onPressed: onAction, child: Text(actionLabel!));
+    return LayoutBuilder(
+      builder: (context, constraints) =>
+          constraints.maxWidth < 300 ||
+              MediaQuery.textScalerOf(context).scale(1) >= 1.6
+          ? Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [heading, action],
+            )
+          : Row(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Expanded(child: heading),
+                action,
+              ],
+            ),
+    );
+  }
 }
 
 class Planext4uHorizontalRail extends StatelessWidget {
@@ -628,6 +662,7 @@ class Planext4uProductCard extends StatelessWidget {
     required this.price,
     required this.status,
     this.onPressed,
+    this.image,
     this.available = true,
     this.favorite = false,
     this.onFavorite,
@@ -635,6 +670,7 @@ class Planext4uProductCard extends StatelessWidget {
     super.key,
   });
 
+  final Widget? image;
   final String name;
   final String vendor;
   final String price;
@@ -653,9 +689,12 @@ class Planext4uProductCard extends StatelessWidget {
         builder: (context, constraints) {
           final media = Stack(
             children: [
-              Planext4uMediaPlaceholder(
-                label: 'Product image placeholder for $name',
-              ),
+              if (image != null)
+                AspectRatio(aspectRatio: 1.2, child: image!)
+              else
+                Planext4uMediaPlaceholder(
+                  label: 'Product image placeholder for $name',
+                ),
               if (onFavorite != null)
                 Positioned(
                   top: Planext4uSpacing.x1,
@@ -743,6 +782,7 @@ class Planext4uStatePanel extends StatelessWidget {
     required this.state,
     required this.title,
     required this.message,
+    this.emptyIcon = Icons.inbox_outlined,
     this.actionLabel,
     this.onAction,
     super.key,
@@ -751,50 +791,109 @@ class Planext4uStatePanel extends StatelessWidget {
   final Planext4uViewState state;
   final String title;
   final String message;
+  final IconData emptyIcon;
   final String? actionLabel;
   final VoidCallback? onAction;
 
   @override
   Widget build(BuildContext context) {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
     final icon = switch (state) {
       Planext4uViewState.loading => null,
-      Planext4uViewState.empty => Icons.inbox_outlined,
+      Planext4uViewState.empty => emptyIcon,
       Planext4uViewState.error => Icons.error_outline,
       Planext4uViewState.offline => Icons.cloud_off_outlined,
       Planext4uViewState.permissionDenied => Icons.lock_outline,
     };
+    final (background, foreground) = switch (state) {
+      Planext4uViewState.error => (
+        colors.errorContainer,
+        colors.onErrorContainer,
+      ),
+      Planext4uViewState.permissionDenied || Planext4uViewState.offline => (
+        colors.secondaryContainer,
+        colors.onSecondaryContainer,
+      ),
+      _ => (colors.primaryContainer, colors.onPrimaryContainer),
+    };
+    final glyph = icon == null
+        ? SizedBox.square(
+            dimension: 34,
+            child: CircularProgressIndicator(
+              strokeWidth: 3,
+              semanticsLabel: title,
+            ),
+          )
+        : Planext4uIconTile(
+            icon,
+            size: 40,
+            background: background,
+            foreground: foreground,
+          );
+    final content = Column(
+      mainAxisSize: MainAxisSize.min,
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Semantics(
+          header: true,
+          excludeSemantics: state == Planext4uViewState.loading,
+          child: Text(title, style: theme.textTheme.titleMedium),
+        ),
+        const SizedBox(height: Planext4uSpacing.x1),
+        Text(
+          message,
+          style: theme.textTheme.bodyMedium?.copyWith(
+            color: colors.onSurfaceVariant,
+          ),
+        ),
+        if (actionLabel != null) ...[
+          const SizedBox(height: Planext4uSpacing.x2),
+          Planext4uButton(
+            label: actionLabel!,
+            kind: Planext4uButtonKind.secondary,
+            onPressed: onAction,
+          ),
+        ],
+      ],
+    );
     return Semantics(
       container: true,
       liveRegion: state != Planext4uViewState.loading,
-      label: '$title. $message',
-      child: Card(
-        child: Padding(
-          padding: const EdgeInsets.all(Planext4uSpacing.x5),
-          child: Column(
-            children: [
-              if (state == Planext4uViewState.loading)
-                const CircularProgressIndicator(
-                  semanticsLabel: 'Loading content',
-                )
-              else
-                Icon(icon, size: 32),
-              const SizedBox(height: Planext4uSpacing.x3),
-              Text(
-                title,
-                textAlign: TextAlign.center,
-                style: Theme.of(context).textTheme.titleMedium,
-              ),
-              const SizedBox(height: Planext4uSpacing.x2),
-              Text(message, textAlign: TextAlign.center),
-              if (actionLabel != null) ...[
-                const SizedBox(height: Planext4uSpacing.x4),
-                Planext4uButton(
-                  label: actionLabel!,
-                  kind: Planext4uButtonKind.secondary,
-                  onPressed: onAction,
-                ),
-              ],
-            ],
+      child: Material(
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(Planext4uRadii.card),
+          side: BorderSide(color: colors.outlineVariant),
+        ),
+        color: colors.surface,
+        child: SingleChildScrollView(
+          primary: false,
+          padding: const EdgeInsets.all(Planext4uSpacing.x4),
+          child: LayoutBuilder(
+            builder: (context, constraints) {
+              final stack =
+                  constraints.maxWidth < 216 ||
+                  MediaQuery.textScalerOf(context).scale(1) >= 1.6;
+              if (stack) {
+                return Column(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    glyph,
+                    const SizedBox(height: Planext4uSpacing.x3),
+                    content,
+                  ],
+                );
+              }
+              return Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  glyph,
+                  const SizedBox(width: Planext4uSpacing.x3),
+                  Expanded(child: content),
+                ],
+              );
+            },
           ),
         ),
       ),

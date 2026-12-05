@@ -1,0 +1,57 @@
+# Customer Mobile Ads integration
+
+The pinned Google Mobile Ads Flutter plugin is9.2.0, compatible with pinned Flutter3.41.4. The current UI supports the governed CUSTOMER banner placements HOME_BANNER, SOCIAL_FEED_BANNER, CLASSIFIEDS_BANNER, CATALOG_BANNER and SERVICE_DIRECTORY_BANNER. Other formats fail closed. A disabled, unconfigured, malformed, expired or unavailable placement adds no advertising widget and invokes no ad SDK entry point.
+
+## Admission and integration
+
+Construct `CustomerAdsController(sdk: GoogleCustomerAdsSdk(), hasAdvertisingConsent: (version) => consent.granted(ConsentPurpose.advertising, version), hasAnalyticsConsent: ...)` once per authenticated scope. First-party ADVERTISING consent is optional, separate from ANALYTICS, current-version checked, and never unlocks welcome, referral or any other loyalty reward.
+
+Pass only a newly fetched authenticated server response through `PublishedAdPlacement.fromJson` into `update(placement,width:...)`. Enabled responses need exact native AppID/platform, approved policy ID/revision, an admitted BANNER format, advertising consent version and `valid_until`. The controller admits for the shorter of server expiry or one minute of fetch freshness. On fetch/config failure call `update(null,...)` or `revoke()`; never substitute cached enabled settings.
+
+Render `CustomerHomeAdvertisement(controller: controller)` only at the explicitly intended home location. Root navigation must synchronously call `revoke()` on background/inactive/route removal, logout, scope switch, first-party consent withdrawal, and failed/refreshed authority. Fetch fresh placement on a suitable home/resume transition; no automatic renewal of an expired placement. Dispose the controller when its authenticated scope ends. Its pending and displayed native banners are disposed on revocation, preventing retained auto-refresh. No new request starts after a delayed adaptive-size lookup if authority has changed.
+
+The bridge updates UMP only after the first-party/server/native configuration gates; it requires a successful current UMP update/form and `canRequestAds()` before SDK initialization and again before loading. It requests nonpersonalized banners without user IDs, keywords, location targeting, consent-sync IDs or debug overrides. It disables mediation initialization, the iOS same-app key and iOS automated SDK crash reports. A failed UMP update does not fall back to an older cached affirmative status.
+
+Expose `showPrivacyOptions` from the privacy screen when `privacyOptionsRequired` is true, and disable the button while `privacyOptionsBusy`. After prior UMP participation, this explicit user action remains available even if first-party advertising was withdrawn or server policy disabled. It changes only the provider privacy choice, without initializing Mobile Ads or loading ads. Initial users with no prior participation make no provider call through this entry point.
+
+Optional `diagnostic` callbacks receive only a current opaque admission plus REQUESTED/LOADED/IMPRESSION/CLICK/LOAD_FAILED. They require a separate live ANALYTICS choice, the server diagnostic permission and unexpired admission. They are unverified SDK diagnostics, never earned money, an authoritative impression ledger, or points. Do not log/store opaque admission tokens, raw provider errors or native user/device identifiers.
+
+## Native configuration and production guards
+
+Android and iOS return actual compiled manifest/plist identifiers over `net.planext4u/customer_admob_configuration`; Dart-declared configuration is not substituted for native truth. Development/staging use only Google's official sample AppIDs and banner units. These are test identifiers, not this project's approved production publisher account. Android removes the device AD_ID permission; the integration does not request iOS tracking permission.
+
+Android production requires protected CI inputs `P4U_ADMOB_ANDROID_APP_ID` and identical `P4U_ADMOB_ANDROID_APPROVED_APP_ID`. The existing protected-signing guard is preserved. A production distribution fails if AppID is missing, malformed, unapproved or a Google sample.
+
+The protected production-customer workflow validates four per-role environment variables: `P4U_ADMOB_ANDROID_APP_ID`, `P4U_ADMOB_ANDROID_APPROVED_APP_ID`, `P4U_ADMOB_IOS_APP_ID`, `P4U_ADMOB_IOS_APPROVED_APP_ID`. They are not workflow-dispatch defaults or inferred approvals. Vendor/rider require none of these fields. `tool/prepare_admob_release.dart` writes the ignored iOS public configuration atomically only after all four values pass validation; CI always removes that file during cleanup.
+
+iOS `Flutter/AdMob.xcconfig` defaults only to the Google sample and NO approval. Protected CI supplies ignored `Flutter/AdMob-Protected.xcconfig` before a production build, setting `P4U_ADMOB_APP_ID` to the actual approved AppID, `P4U_ADMOB_APPROVED=YES`, and `P4U_ADMOB_APPROVED_APP_ID` to that identical value. The Xcode build phase rejects sample/missing/malformed/mismatched/unapproved values for Release-production and Profile-production. No invented production ID is present in source.
+
+Published server placement must independently match the compiled approved AppID and verified provider-owned ad unit. Native public identifier configuration alone does not establish an approved placement. AdMob account/app approval, configured UMP privacy messages and production identifiers remain external deployment prerequisites; the app does not manufacture them.
+
+## Tested Android compatibility pin
+
+The customer app uses AGP9.1.1, Gradle9.3.1 (official distribution SHA25617f277867f6914d61b1aa02efab1ba7bb439ad652ca485cd8ca6842fccec6e43), and compileSdk37 with unchanged Flutter3.41.4, targetSdk and minSdk. Vendor/rider keep their previous AGP8.11.1/Gradle8.14/Flutter SDK compile level. The current Google plugin's Lifecycle2.11 Compose artifacts require API37/AGP9.1, so the previous customer AGP8.11/API36 build fails its AAR metadata check. No Lifecycle version is forced down.
+
+Google documents the temporary `android.builtInKotlin=false` and `android.newDsl=false` compatibility settings used here; they must be revisited before AGP10. Explicit resValues preserves existing flavor names. A version-checked hook applies the existing Kotlin plugin only for package_info_plus10.2.1, whose build checks AGP major and otherwise assumes built-in Kotlin even when it was explicitly opted out. Updating that package stops the build until the hook is reviewed. Flutter3.41 integration_test exposes legacy Espresso3.2 APIs; stable Espresso3.7 constraints retain instrumentation and satisfy strict unique-namespace validation. Manifest namespace validation, R8, TLS, backup and signing controls remain enabled. Builds use two workers,2GB heap and no persistent daemon.
+
+Official rationale: [AGP9.1.1 compatibility](https://developer.android.com/build/releases/agp-9-1-0-release-notes), [documented Kotlin/DSL opt-outs](https://developer.android.com/build/migrate-to-built-in-kotlin), [AndroidX Test stable versions](https://developer.android.com/jetpack/androidx/releases/test), [Google9.2 changelog](https://pub.dev/packages/google_mobile_ads/changelog). Pinning Google9.1 instead would retain fixed UIScene UMP-presentation, large-banner-sizing and Android ads-map thread-safety issues relevant to this integration. The scoped toolchain update preserves the official9.2 fixes without patching downloaded packages.
+
+## Scope of SDK lifecycle guarantees
+
+There is no SDK shutdown/uninitialization claim. After legitimate initialization, this code blocks new loads, disposes pending/displayed banners to stop their refresh, rejects late results, and suppresses local diagnostics after authority expires or changes. It cannot undo a provider request that was already in flight while authority was valid, or claim all SDK network activity globally stops.
+
+Google's official changelog documents removal of App Measurement initialization from the Android/iOS SDKs (Android23/iOS11.3 era); the pinned Flutter9.2.0 SDK dependencies are newer (Android25.5, iOS minimum13.11; the actual SPM build resolved13.12.0 and UMP3.1.0). Legacy delay-measurement flags are therefore not the admission authority. iOS retains defensive `GADDelayAppMeasurementInit=true` without relying on it as proof. Official sources: [Flutter quick start](https://developers.google.com/admob/flutter/quick-start), [UMP](https://developers.google.com/admob/flutter/privacy), [banner lifecycle](https://developers.google.com/admob/flutter/banner), [Google changelog](https://github.com/googleads/googleads-mobile-unity/blob/main/ChangeLog.txt), [SDK team's legacy-flag clarification](https://groups.google.com/g/google-admob-ads-sdk/c/73Vk7nADtbk).
+
+Focused tests use fake ad SDK boundaries and mocked native channels; they make no real ad request, spend, reward or revenue claim. Native build/launch and external provider acceptance must be reported separately.
+
+Provider privacy entry after restart
+
+`privacy_history.dart` keeps two encrypted, device-local booleans: an admitted UMP attempt may have happened, and whether the last provider response required privacy options. It stores no identity, device identifier, consent string, policy evidence, or grant. The attempt marker commits before UMP is entered so an unknown callback or process exit cannot silently remove the privacy entry. Logout keeps this marker. Unreadable records remain on disk, block new SDK interaction, and offer a local-only retry.
+
+The coordinator restores local history without calling Google. A prior marker exposes an explicit privacy action even when first-party Advertising is withdrawn or placements are disabled. That action refreshes UMP information and checks the current provider requirement before presenting privacy options. It does not present an initial consent form, initialize Mobile Ads, request an ad, or reuse an old admission. The marker never authorizes any ad: fresh server scope, first-party policy consent and Google consent remain independent requirements. This follows the [UMP guidance](https://developers.google.com/admob/flutter/privacy) to refresh provider authority rather than treating saved consent state as a grant.
+
+All UMP operations share a bounded process queue. A live scope/foreground predicate is checked after queue waits and consent-information updates, before any new form presentation. A provider request or form already sent cannot be undone by Dart disposal; no SDK shutdown or complete network-stop guarantee is asserted.
+
+Android contextual-banner permissions
+
+The customer manifest removes Google Play `AD_ID` and the three optional AdServices Ads ID, Attribution and Topics permissions. Google's [Privacy Sandbox guide](https://developers.google.com/admob/android/privacy/sandbox) explicitly supports opting out by preventing these permissions from merging; [Android manifest rules](https://developer.android.com/build/manage-manifests) define the `tools:node="remove"` mechanism. INTERNET and network-state permissions remain. The Gradle `verify<Variant>ContextualAdManifest` task checks the actual merged [manifest artifact](https://developer.android.com/reference/tools/gradle-api/9.1/com/android/build/api/artifact/SingleArtifact.MERGED_MANIFEST) before packaging, rejecting those four permissions. This does not claim that an initialized ad SDK stops all provider traffic.

@@ -8,3 +8,4 @@ export 'src/generated/common_api.g.dart';
 export 'src/generated/common_models.g.dart';
 export 'src/request.dart';
 export 'src/transport.dart';
+export 'src/private_media.dart';

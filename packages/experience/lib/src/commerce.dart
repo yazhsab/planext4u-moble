@@ -187,25 +187,36 @@ final class CartController extends ChangeNotifier {
   CartController({required CartRemote remote}) : _remote = remote;
 
   final CartRemote _remote;
+  bool _disposed = false;
+  int _loadEpoch = 0;
   CartState _state = const CartState(status: CartStatus.loading);
   CartState get state => _state;
 
   Future<void> load() async {
+    if (_disposed || _state.status == CartStatus.updating) return;
+    final epoch = ++_loadEpoch;
     _set(CartState(status: CartStatus.loading, cart: _state.cart));
     try {
-      _set(CartState(status: CartStatus.ready, cart: await _remote.getCart()));
+      final cart = await _remote.getCart();
+      if (_disposed || epoch != _loadEpoch) return;
+      _set(CartState(status: CartStatus.ready, cart: cart));
     } catch (_) {
+      if (_disposed || epoch != _loadEpoch) return;
       _set(CartState(status: CartStatus.failure, cart: _state.cart));
     }
   }
 
   Future<bool> setItem(String variantId, int quantity) async {
+    if (_disposed || _state.status == CartStatus.updating) return false;
     var current = _state.cart;
     if (current == null) {
       await load();
       current = _state.cart;
     }
-    if (current == null) return false;
+    if (_disposed || current == null || _state.status == CartStatus.updating) {
+      return false;
+    }
+    ++_loadEpoch;
     _set(CartState(status: CartStatus.updating, cart: current));
     try {
       final updated = await _remote.setItem(
@@ -213,9 +224,11 @@ final class CartController extends ChangeNotifier {
         quantity: quantity,
         expectedRevision: current.revision,
       );
+      if (_disposed) return false;
       _set(CartState(status: CartStatus.ready, cart: updated));
       return true;
     } on ApiConflictFailure catch (failure) {
+      if (_disposed) return false;
       if (failure.code == 'CART_REVISION_CONFLICT') {
         CustomerCart? refreshed;
         try {
@@ -247,25 +260,38 @@ final class CartController extends ChangeNotifier {
   }
 
   Future<bool> removeItem(String variantId) async {
+    if (_disposed || _state.status == CartStatus.updating) return false;
     final current = _state.cart;
     if (current == null) return false;
+    ++_loadEpoch;
     _set(CartState(status: CartStatus.updating, cart: current));
     try {
       final updated = await _remote.removeItem(
         variantId: variantId,
         expectedRevision: current.revision,
       );
+      if (_disposed) return false;
       _set(CartState(status: CartStatus.ready, cart: updated));
       return true;
     } catch (_) {
+      if (_disposed) return false;
+      _set(CartState(status: CartStatus.failure, cart: current));
       await load();
       return false;
     }
   }
 
   void _set(CartState value) {
+    if (_disposed) return;
     _state = value;
     notifyListeners();
+  }
+
+  @override
+  void dispose() {
+    _disposed = true;
+    ++_loadEpoch;
+    super.dispose();
   }
 }
 

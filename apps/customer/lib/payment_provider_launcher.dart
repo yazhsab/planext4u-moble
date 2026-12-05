@@ -27,6 +27,7 @@ final class NativePaymentProviderLauncher implements PaymentProviderLauncher {
 
   @override
   Future<void> launch(CustomerPayment payment) async {
+    if (!payment.canContinuePayment) throw const PaymentHandoffUnavailable();
     switch (payment.method) {
       case CustomerPaymentMethod.razorpay:
         await _razorpay.launch(payment);
@@ -49,6 +50,7 @@ final class RazorpayNativeCheckout implements NativeProviderCheckout {
 
   @override
   Future<void> launch(CustomerPayment payment) async {
+    if (!payment.canContinuePayment) throw const PaymentHandoffUnavailable();
     final handoff = payment.clientHandoff;
     if (handoff == null ||
         handoff.type != 'RAZORPAY_CHECKOUT' ||
@@ -91,7 +93,9 @@ final class RazorpayNativeCheckout implements NativeProviderCheckout {
         'amount': payment.amount.amountMinor,
         'currency': payment.amount.currency,
         'name': 'Planext4u',
-        'description': 'Order ${payment.orderReference}',
+        'description': handoff.publicKey.startsWith('rzp_live_')
+            ? 'Live payment (real charge) · ${payment.orderReference}'
+            : 'Test payment · ${payment.orderReference}',
         'retry': {'enabled': false},
       });
       await result.future.timeout(const Duration(minutes: 10));
@@ -111,6 +115,7 @@ final class PaystackNativeCheckout implements NativeProviderCheckout {
 
   @override
   Future<void> launch(CustomerPayment payment) async {
+    if (!payment.canContinuePayment) throw const PaymentHandoffUnavailable();
     final handoff = payment.clientHandoff;
     if (handoff == null ||
         handoff.type != 'PAYSTACK_CHECKOUT' ||

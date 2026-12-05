@@ -37,6 +37,9 @@ against the latest uploaded version; local validation cannot prove monotonicity.
 Credentials are decoded only into the ephemeral runner, validated before the
 build and removed in an always-running cleanup step. Production Android release
 tasks also fail locally when protected signing variables are incomplete.
+The production iPhone build checks that the protected Firebase plist matches
+the bundle identifier and copies it into the app before signing. The workflow
+compares the exported IPA resource with the protected input before uploading.
 
 ## Candidate procedure
 
@@ -56,6 +59,18 @@ tasks also fail locally when protected signing variables are incomplete.
 Each role is released independently. A customer release never supplies vendor
 or rider credentials, and a problem in one role can be halted without advancing
 the others.
+
+With the pinned Flutter 3.41.4 SDK, use the normal `flutter build ... --release`
+command when switching from debug/integration tests to release. `--no-pub` also
+skips platform-plugin regeneration in that SDK; a stale development registrant
+can reference IntegrationTestPlugin after release Gradle correctly excludes it.
+The protected release workflow already uses the normal command. Do not edit the
+generated registrant or include test plugins in production to bypass this.
+
+The customer Android runtime explicitly includes SLF4J's matching 1.7 no-op
+binding for Paystack's transitive Pusher/WebSocket API. This provides the binder
+class required by R8 while preserving the dependency's default no-op logging;
+R8 validation remains enabled. See the [SLF4J binding guidance](https://www.slf4j.org/codes.html#StaticLoggerBinder).
 
 ## Progressive rollout
 

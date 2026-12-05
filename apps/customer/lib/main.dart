@@ -16,6 +16,10 @@ import 'package:planext4u_observability/planext4u_observability.dart';
 import 'package:planext4u_storage/planext4u_storage.dart';
 
 import 'community_capture.dart';
+import 'advertising/runtime.dart';
+import 'avatar_capture.dart';
+import 'voice_player.dart';
+import 'social_rtc.dart';
 import 'firebase_identity_providers.dart';
 import 'payment_provider_launcher.dart';
 import 'push_registration.dart';
@@ -25,13 +29,12 @@ Future<void> main() async {
   WidgetsFlutterBinding.ensureInitialized();
   FirebaseAuth? firebaseAuth;
   FirebaseMessaging? firebaseMessaging;
-  Object? firebaseFailure;
   try {
     await Firebase.initializeApp();
     firebaseAuth = FirebaseAuth.instance;
     firebaseMessaging = FirebaseMessaging.instance;
-  } catch (error) {
-    firebaseFailure = error;
+  } catch (_) {
+    // The sign-in screen shows the provider-unavailable state when needed.
   }
   final config = AppConfig.fromCompileTime();
   final observability = _observability(config.environment);
@@ -42,7 +45,6 @@ Future<void> main() async {
       apiDiagnostics: observability.apiDiagnostics,
       firebaseAuth: firebaseAuth,
       firebaseMessaging: firebaseMessaging,
-      firebaseFailure: firebaseFailure,
     ),
   );
   WidgetsBinding.instance.addPostFrameCallback(
@@ -58,39 +60,63 @@ class CustomerRuntime extends StatefulWidget {
     required this.config,
     this.firebaseAuth,
     this.firebaseMessaging,
-    this.firebaseFailure,
     this.communityMediaUploader,
     this.socialRtcProviderFactory,
     this.apiDiagnostics = const NoopApiDiagnostics(),
+    this.identitySession,
+    this.appearancePreferences,
+    this.accountPrivacyFactory,
     super.key,
   });
 
   final AppConfig config;
   final FirebaseAuth? firebaseAuth;
   final FirebaseMessaging? firebaseMessaging;
-  final Object? firebaseFailure;
   final CommunityMediaUploader? communityMediaUploader;
   final SocialRtcOfferProviderFactory? socialRtcProviderFactory;
   final ApiDiagnostics apiDiagnostics;
+
+  /// Optional account-lifetime dependencies; ownership transfers to runtime.
+  final IdentitySessionController? identitySession;
+  final AppearancePreferencesController? appearancePreferences;
+  final AccountPrivacyControllerFactory? accountPrivacyFactory;
 
   @override
   State<CustomerRuntime> createState() => _CustomerRuntimeState();
 }
 
-class _CustomerRuntimeState extends State<CustomerRuntime> {
+class _CustomerRuntimeState extends State<CustomerRuntime>
+    with WidgetsBindingObserver {
   final IoApiTransport _transport = IoApiTransport();
   IdentitySessionController? _session;
   StreamSubscription<IdentitySessionState>? _sessionSubscription;
   CatalogController? _catalog;
+  CatalogLocationController? _catalogLocations;
   MarketplaceController? _marketplace;
   CartController? _cart;
   TransactionController? _transactions;
+  ScopedEncryptedPaymentRecoveryStore? _paymentRecoveryStore;
   ServiceBookingController? _serviceBookings;
   FoodController? _food;
+  ServiceBookingPendingPurchaseStore? _pendingServicePurchases;
+  FoodPendingPurchaseStore? _pendingFoodPurchases;
+  String? _purchaseRecoveryScope;
+  String? _controllerSessionId;
+  int _controllerEpoch = 0;
+  bool Function()? _controllerScopeActive;
+  bool _signingOut = false;
+  CustomerAdvertisingCoordinator? _advertising;
   SocialController? _social;
   Phase5Controller? _phase5;
+  SocialRtcOfferProviderFactory? _socialRtcFactory;
   CommunityMediaCoordinator? _communityMediaCoordinator;
+  PrivateMediaUploads? _mediaUploads;
+  OnboardingDocumentStore? _pendingCommunityDocuments;
+  OnboardingDocumentStore? _pendingAvatars;
+  SocialAvatarUploader? _avatarUploader;
   AccountPrivacyController? _accountPrivacy;
+  bool _accountPrivacyOnly = false;
+  BankVerificationApi? _franchiseBank;
   IdentityProfileController? _identityProfile;
   IdentitySessionManagementController? _sessionManagement;
   NotificationPreferencesController? _notificationPreferences;
@@ -100,7 +126,7 @@ class _CustomerRuntimeState extends State<CustomerRuntime> {
   ConsentController? _consent;
   LocationController? _location;
   GeocodingRemote? _geocoding;
-  final _EncryptedLocationStore _locationStore = _EncryptedLocationStore();
+  ScopedCustomerLocationStore? _locationStore;
   Object? _startupFailure;
   CustomerPushRegistration? _pushRegistration;
   Uri? _notificationUri;
@@ -108,89 +134,252 @@ class _CustomerRuntimeState extends State<CustomerRuntime> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     unawaited(_initialize());
   }
 
   Future<void> _initialize() async {
     try {
-      final appearance = AppearancePreferencesController.platform(
-        namespace: 'planext4u.customer.appearance.v1',
-      );
+      final appearance =
+          widget.appearancePreferences ??
+          AppearancePreferencesController.platform(
+            namespace: 'planext4u.customer.appearance.v1',
+          );
       _appearancePreferences = appearance;
       appearance.addListener(_appearanceChanged);
       await appearance.load();
-      final identityClient = ApiClient(
-        baseUrl: widget.config.apiBaseUrl,
-        transport: _transport,
-        diagnostics: widget.apiDiagnostics,
-      );
-      final deviceId = await PlatformInstallIdStore(
-        namespace: 'planext4u.customer',
-      ).readOrCreate();
-      final session = IdentitySessionController(
-        remote: IdentityApi(identityClient),
-        store: PlatformSecureSessionStore(
-          namespace: 'planext4u.customer.identity.v1',
-        ),
-        applicationRole: AppRole.customer,
-        deviceId: deviceId,
-        country: 'IN',
-      );
+      if (!mounted) return;
+      final providedSession = widget.identitySession;
+      late final IdentitySessionController session;
+      if (providedSession != null) {
+        session = providedSession;
+      } else {
+        final identityClient = ApiClient(
+          baseUrl: widget.config.apiBaseUrl,
+          transport: _transport,
+          diagnostics: widget.apiDiagnostics,
+        );
+        final deviceId = await PlatformInstallIdStore(
+          namespace: 'planext4u.customer',
+        ).readOrCreate();
+        if (!mounted) return;
+        session = IdentitySessionController(
+          remote: IdentityApi(identityClient),
+          store: PlatformSecureSessionStore(
+            namespace: 'planext4u.customer.identity.v1',
+          ),
+          applicationRole: AppRole.customer,
+          deviceId: deviceId,
+          country: widget.config.country,
+          retainAccountPrivacySessions: true,
+        );
+      }
       _session = session;
       _sessionSubscription = session.states.listen((_) {
-        if (mounted) setState(() {});
+        if (!mounted) return;
+        if (_controllerScopeActive?.call() == false) {
+          _disposeControllers(purgeLocation: true);
+        }
+        setState(() {});
       });
       await session.initialize();
-      if (session.state.authentication != null) _buildControllers(session);
+      if (mounted && session.hasAuthorizedSession) _buildControllers(session);
     } catch (error) {
       _startupFailure = error;
     }
     if (mounted) setState(() {});
   }
 
+  Locale get _resolvedAppLocale => resolveAppLocale(
+    preferredLanguageCode: _appearancePreferences?.state.preferences.localeCode,
+    deviceLocales: WidgetsBinding.instance.platformDispatcher.locales,
+  );
+
+  @override
+  void didChangeLocales(List<Locale>? locales) => _appearanceChanged();
+
   void _appearanceChanged() {
-    if (mounted) setState(() {});
+    if (!mounted) return;
+    final bootstrap = _bootstrap;
+    if (bootstrap != null && _controllerScopeActive?.call() == true) {
+      unawaited(bootstrap.setLocale(_resolvedAppLocale.languageCode));
+    }
+    setState(() {});
   }
 
   void _buildControllers(IdentitySessionController session) {
-    if (_catalog != null) return;
+    if (_signingOut || !mounted || !session.hasAuthorizedSession) return;
+    if (_accountPrivacyOnly) _disposeControllers(purgeLocation: true);
+    final authentication = session.state.authentication!;
+    final recoveryScope =
+        '${authentication.tenantId}.${authentication.country}.${authentication.identityId}';
+    if (_catalog != null) {
+      if (_purchaseRecoveryScope == recoveryScope &&
+          _controllerSessionId == authentication.session.id &&
+          _controllerScopeActive?.call() == true) {
+        return;
+      }
+      // Close the previous account's journals before another account can use
+      // controllers. Each scoped namespace has independent ciphertext and keys.
+      unawaited(
+        _purgePurchaseRecovery(
+          _pendingFoodPurchases,
+          _pendingServicePurchases,
+        ).catchError((Object _) {
+          // Authentication cleanup must continue if local deletion fails.
+        }),
+      );
+      _disposeControllers(purgeLocation: true);
+    }
+    _purchaseRecoveryScope = recoveryScope;
+    _controllerSessionId = authentication.session.id;
+    _locationStore = ScopedCustomerLocationStore.platform(
+      tenantId: authentication.tenantId,
+      country: authentication.country,
+      identityId: authentication.identityId,
+    );
+    final epoch = ++_controllerEpoch;
+    final sessionEpoch = session.lifetimeEpoch;
+    bool isScopeActive() {
+      final current = session.state.authentication;
+      return mounted &&
+          epoch == _controllerEpoch &&
+          _session == session &&
+          !session.isDisposed &&
+          session.lifetimeEpoch == sessionEpoch &&
+          session.hasAuthorizedSession &&
+          current?.tenantId == authentication.tenantId &&
+          current?.country == authentication.country &&
+          current?.identityId == authentication.identityId &&
+          current?.session.id == authentication.session.id;
+    }
+
+    _controllerScopeActive = isScopeActive;
     final client = ApiClient(
       baseUrl: widget.config.apiBaseUrl,
       transport: _transport,
       authSession: session,
+      isScopeActive: isScopeActive,
       diagnostics: widget.apiDiagnostics,
     );
+    late final CatalogLocationController catalogLocations;
     final catalogApi = CatalogApi(
       client,
       postalCodeProvider: () => _location?.state.location?.postalCode,
+      locationScopeProvider: () => catalogLocations.scope,
+      onLocationRequired: () => catalogLocations.observeRequired(),
     );
+    catalogLocations = CatalogLocationController(remote: catalogApi);
+    _catalogLocations = catalogLocations;
     _catalog = CatalogController(
       remote: catalogApi,
       cache: MemoryCustomerHomeCache(),
+      locations: catalogLocations,
     );
-    _marketplace = MarketplaceController(remote: catalogApi);
+    _marketplace = MarketplaceController(
+      remote: catalogApi,
+      locations: catalogLocations,
+    );
     _cart = CartController(remote: CartApi(client));
+    _paymentRecoveryStore = ScopedEncryptedPaymentRecoveryStore.platform(
+      tenantId: authentication.tenantId,
+      country: authentication.country,
+      customerId: authentication.identityId,
+      isScopeActive: isScopeActive,
+    );
     _transactions = TransactionController(
       remote: TransactionApi(client),
-      recoveryStore: _EncryptedPaymentRecoveryStore(),
+      recoveryStore: _paymentRecoveryStore,
     );
+    final pendingServicePurchases = EncryptedServiceBookingPendingPurchaseStore(
+      _purchaseRecoveryRecords('service', authentication),
+      tenantId: authentication.tenantId,
+      country: authentication.country,
+      customerId: authentication.identityId,
+    );
+    final pendingFoodPurchases = EncryptedFoodPendingPurchaseStore(
+      _purchaseRecoveryRecords('food', authentication),
+      tenantId: authentication.tenantId,
+      country: authentication.country,
+      customerId: authentication.identityId,
+    );
+    _pendingServicePurchases = pendingServicePurchases;
+    _pendingFoodPurchases = pendingFoodPurchases;
     _serviceBookings = ServiceBookingController(
       remote: ServiceBookingApi(client),
+      pendingStore: pendingServicePurchases,
+      commandStore: _paymentRecoveryStore,
     );
-    _food = FoodController(remote: FoodApi(client));
+    _food = FoodController(
+      remote: FoodApi(client),
+      pendingStore: pendingFoodPurchases,
+      postalCodeProvider: () => _location?.state.canContinue == true
+          ? _location?.state.location?.postalCode
+          : null,
+    );
     _social = SocialController(remote: SocialApi(client));
     final phase5Api = Phase5Api(client);
-    _phase5 = Phase5Controller(remote: phase5Api);
-    final communityMediaUploader = widget.communityMediaUploader;
-    if (communityMediaUploader != null) {
-      _communityMediaCoordinator = createDeviceCommunityMediaCoordinator(
-        uploader: communityMediaUploader,
-      );
-    }
-    _accountPrivacy = AccountPrivacyController(phase5Api);
+    _socialRtcFactory = () =>
+        NativeSocialRtcPeer(iceProvider: phase5Api.callIce);
+    _phase5 = Phase5Controller(
+      remote: phase5Api,
+      currency: session.state.authentication?.country == 'NG' ? 'NGN' : 'INR',
+      voicePlayerFactory: NativeSocialVoicePlayer.new,
+    );
+    final uploads = PrivateMediaUploads(
+      client: client,
+      allowInsecureDevelopmentUploads:
+          widget.config.environment == AppEnvironment.development,
+    );
+    _mediaUploads = uploads;
+    final pendingCommunityDocuments = EncryptedOnboardingDocumentStore.platform(
+      'community.pending.customer.${authentication.tenantId}.${authentication.country}.${authentication.identityId}'
+          .toLowerCase(),
+      allowedKinds: const {'homeImage', 'classifiedImage'},
+    );
+    _pendingCommunityDocuments = pendingCommunityDocuments;
+    final pendingAvatars = EncryptedOnboardingDocumentStore.platform(
+      'profile.avatar.pending.customer.${authentication.tenantId}.${authentication.country}.${authentication.identityId}'
+          .toLowerCase(),
+      allowedKinds: const {'avatar'},
+    );
+    _pendingAvatars = pendingAvatars;
+    _avatarUploader = createNativeSocialAvatarUploader(
+      uploads: uploads,
+      pendingAvatars: pendingAvatars,
+    );
+    final communityMediaUploader =
+        widget.communityMediaUploader ??
+        ApiCommunityMediaUploader(
+          uploads,
+          pendingDocuments: pendingCommunityDocuments,
+        );
+    _communityMediaCoordinator = createDeviceCommunityMediaCoordinator(
+      uploader: communityMediaUploader,
+    );
+    _accountPrivacy =
+        (widget.accountPrivacyFactory ?? AccountPrivacyController.forAccount)(
+          client: client,
+          tenantId: authentication.tenantId,
+          country: authentication.country,
+          identityId: authentication.identityId,
+          isScopeActive: isScopeActive,
+        );
+    _franchiseBank = BankVerificationApi(client, role: 'franchise');
     _identityProfile = IdentityProfileController(
       expectedRole: AppRole.customer,
       remote: IdentityProfileApi(client),
+      isScopeActive: isScopeActive,
+      applyAppLocale: (locale) async {
+        final appearance = _appearancePreferences;
+        if (!isScopeActive() || appearance == null || appearance.isDisposed) {
+          return false;
+        }
+        await appearance.setLocale(locale);
+        return isScopeActive() &&
+            !appearance.isDisposed &&
+            appearance.state.preferences.localeCode == locale;
+      },
     );
     _sessionManagement = IdentitySessionManagementController(
       IdentitySessionManagementApi(client),
@@ -216,30 +405,58 @@ class _CustomerRuntimeState extends State<CustomerRuntime> {
         allowedHost: widget.config.deepLinkHost,
         allowedScheme: identity.customScheme,
         onDeepLink: (uri) {
+          if (!isScopeActive()) return;
           _notificationUri = uri;
           if (mounted) setState(() {});
         },
       );
       unawaited(_pushRegistration!.start());
     }
+    final bootstrapPlatform = Platform.isIOS
+        ? MobilePlatform.ios
+        : MobilePlatform.android;
+    const bootstrapVersion = String.fromEnvironment(
+      'APP_VERSION',
+      defaultValue: '0.1.0',
+    );
     _bootstrap = BootstrapController(
       remote: BootstrapApi(client),
-      cache: _EncryptedBootstrapCache(),
-      platform: Platform.isIOS ? MobilePlatform.ios : MobilePlatform.android,
-      appVersion: const String.fromEnvironment(
-        'APP_VERSION',
-        defaultValue: '0.1.0',
+      cache: MemoryBootstrapCache(),
+      cacheForLocale: (locale) => ScopedBootstrapCache(
+        ScopedConfigurationCache.platform(
+          backendOrigin: widget.config.apiBaseUrl.origin,
+          tenantId: authentication.tenantId,
+          country: authentication.country,
+          locale: locale,
+          platform: bootstrapPlatform.wireValue,
+          appVersion: bootstrapVersion,
+        ),
       ),
-      locale: Platform.localeName.split(RegExp('[-_]')).first,
+      platform: bootstrapPlatform,
+      appVersion: bootstrapVersion,
+      locale: _resolvedAppLocale.languageCode,
     );
     _consent = ConsentController(ConsentApi(client));
+    _advertising = CustomerAdvertisingCoordinator(
+      remote: CustomerAdvertisingApi(
+        client: client,
+        platform: Platform.isIOS ? 'iOS' : 'Android',
+        isScopeActive: isScopeActive,
+      ),
+      consent: _consent!,
+      bootstrap: _bootstrap!,
+      isScopeActive: isScopeActive,
+      dataSaver: () =>
+          _appearancePreferences?.state.preferences.dataSaver ?? true,
+      appearance: _appearancePreferences,
+    );
     _location = LocationController(
       platform: const GeolocatorDeviceLocation(),
       remote: ServiceabilityApi(client),
       hasConsent: _hasLocationConsent,
     );
     _geocoding = GeocodingApi(client);
-    unawaited(_loadCustomerBootstrap());
+    unawaited(_loadCustomerBootstrap(isScopeActive));
   }
 
   bool _hasLocationConsent() {
@@ -256,13 +473,67 @@ class _CustomerRuntimeState extends State<CustomerRuntime> {
     return false;
   }
 
-  Future<void> _loadCustomerBootstrap() async {
+  void _buildAccountPrivacyOnly(IdentitySessionController session) {
+    if (_signingOut ||
+        !mounted ||
+        session.hasAuthorizedSession ||
+        !session.hasAccountPrivacySession) {
+      return;
+    }
+    if (_accountPrivacyOnly &&
+        _accountPrivacy != null &&
+        _controllerScopeActive?.call() == true) {
+      return;
+    }
+    _disposeControllers(purgeLocation: true);
+    final auth = session.state.authentication!;
+    final epoch = _controllerEpoch, sessionEpoch = session.lifetimeEpoch;
+    bool active() {
+      final current = session.state.authentication;
+      return mounted &&
+          epoch == _controllerEpoch &&
+          identical(session, _session) &&
+          !session.isDisposed &&
+          session.lifetimeEpoch == sessionEpoch &&
+          session.hasAccountPrivacySession &&
+          !session.hasAuthorizedSession &&
+          current?.tenantId == auth.tenantId &&
+          current?.country == auth.country &&
+          current?.identityId == auth.identityId &&
+          current?.session.id == auth.session.id;
+    }
+
+    _controllerScopeActive = active;
+    _accountPrivacyOnly = true;
+    final client = ApiClient(
+      baseUrl: widget.config.apiBaseUrl,
+      transport: _transport,
+      authSession: session.accountPrivacyAuthSession,
+      isScopeActive: active,
+      diagnostics: widget.apiDiagnostics,
+    );
+    _accountPrivacy =
+        (widget.accountPrivacyFactory ?? AccountPrivacyController.forAccount)(
+          client: client,
+          tenantId: auth.tenantId,
+          country: auth.country,
+          identityId: auth.identityId,
+          isScopeActive: active,
+        );
+  }
+
+  Future<void> _loadCustomerBootstrap(bool Function() isScopeActive) async {
+    final bootstrap = _bootstrap!, consent = _consent!, location = _location!;
+    final store = _locationStore;
     try {
-      await Future.wait([_bootstrap!.load(), _consent!.load()]);
-      final selected = await _locationStore.read();
-      if (selected != null && _hasLocationConsent()) {
-        await _location!.selectManual(selected);
-      }
+      await Future.wait([bootstrap.load(), consent.load()]);
+      if (!isScopeActive()) return;
+      if (store == null) return;
+      await location.restoreSavedLocation(() async {
+        final skipped = await store.readSkipChoice();
+        if (!isScopeActive() || skipped) return null;
+        return store.read();
+      });
     } catch (_) {
       // Each controller exposes a retryable UI state; startup remains available.
     }
@@ -270,26 +541,75 @@ class _CustomerRuntimeState extends State<CustomerRuntime> {
 
   Future<void> _authenticated() async {
     final session = _session;
-    if (session != null && session.state.authentication != null) {
+    if (session != null && session.hasAuthorizedSession) {
       _buildControllers(session);
       if (mounted) setState(() {});
     }
   }
 
   Future<void> _signOut() async {
+    if (_signingOut) return;
+    setState(() => _signingOut = true);
+    final session = _session, sessionEpoch = _session?.lifetimeEpoch;
+    final food = _pendingFoodPurchases, services = _pendingServicePurchases;
+    final locationStore = _locationStore;
+    final exportCleanup = _accountPrivacy?.exports?.close();
+    final community = _communityMediaCoordinator,
+        documents = _pendingCommunityDocuments;
+    final avatar = _avatarUploader,
+        avatars = _pendingAvatars,
+        push = _pushRegistration;
+    _advertising?.revoke();
+    _mediaUploads?.close();
     try {
-      await _pushRegistration?.dispose(unregister: true);
-    } catch (_) {
-      // Session revocation still proceeds if a provider token is unavailable.
+      try {
+        try {
+          try {
+            await exportCleanup;
+          } finally {
+            await _purgePurchaseRecovery(food, services);
+          }
+        } finally {
+          await locationStore?.purge();
+        }
+      } finally {
+        try {
+          await community?.dispose();
+          await documents?.clear();
+        } finally {
+          try {
+            await avatar?.dispose();
+          } finally {
+            await avatars?.clear();
+          }
+        }
+      }
+    } finally {
+      try {
+        await push?.dispose(unregister: true);
+      } catch (_) {
+        /* Credential revocation continues if cleanup is unavailable. */
+      }
+      try {
+        ++_controllerEpoch;
+        // An external authentication change during cleanup belongs to another
+        // lifetime. This logout must not revoke that newer login.
+        if (identical(session, _session) &&
+            session?.lifetimeEpoch == sessionEpoch) {
+          await session?.signOut();
+        }
+      } finally {
+        _pushRegistration = null;
+        _disposeControllers();
+        _signingOut = false;
+        if (mounted) setState(() {});
+      }
     }
-    _pushRegistration = null;
-    await _session?.signOut();
-    _disposeControllers();
-    if (mounted) setState(() {});
   }
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
     _disposeControllers();
     unawaited(_sessionSubscription?.cancel());
     unawaited(_session?.dispose());
@@ -299,9 +619,31 @@ class _CustomerRuntimeState extends State<CustomerRuntime> {
     super.dispose();
   }
 
-  void _disposeControllers() {
+  void _disposeControllers({bool purgeLocation = false}) {
+    ++_controllerEpoch;
+    _accountPrivacyOnly = false;
+    _controllerScopeActive = null;
+    _paymentRecoveryStore?.close();
+    _paymentRecoveryStore = null;
+    final locationStore = _locationStore;
+    locationStore?.close();
+    _locationStore = null;
+    if (purgeLocation && locationStore != null) {
+      unawaited(locationStore.purge().catchError((Object _) {}));
+    }
+    final oldPush = _pushRegistration;
+    _pushRegistration = null;
+    _notificationUri = null;
+    if (oldPush != null) {
+      unawaited(oldPush.dispose(unregister: false).catchError((Object _) {}));
+    }
+    _advertising?.dispose();
+    _advertising = null;
+    _controllerSessionId = null;
     _catalog?.dispose();
     _marketplace?.dispose();
+    _catalogLocations?.dispose();
+    _catalogLocations = null;
     _cart?.dispose();
     _transactions?.dispose();
     _serviceBookings?.dispose();
@@ -309,6 +651,12 @@ class _CustomerRuntimeState extends State<CustomerRuntime> {
     _social?.dispose();
     _phase5?.dispose();
     unawaited(_communityMediaCoordinator?.dispose());
+    unawaited(_avatarUploader?.dispose());
+    _avatarUploader = null;
+    _pendingAvatars = null;
+    _mediaUploads?.close();
+    _mediaUploads = null;
+    _pendingCommunityDocuments = null;
     _accountPrivacy?.dispose();
     _identityProfile?.dispose();
     _sessionManagement?.dispose();
@@ -323,10 +671,14 @@ class _CustomerRuntimeState extends State<CustomerRuntime> {
     _transactions = null;
     _serviceBookings = null;
     _food = null;
+    _pendingServicePurchases = null;
+    _pendingFoodPurchases = null;
+    _purchaseRecoveryScope = null;
     _social = null;
     _phase5 = null;
     _communityMediaCoordinator = null;
     _accountPrivacy = null;
+    _franchiseBank = null;
     _identityProfile = null;
     _sessionManagement = null;
     _notificationPreferences = null;
@@ -344,35 +696,84 @@ class _CustomerRuntimeState extends State<CustomerRuntime> {
     final appearance =
         _appearancePreferences?.state.preferences ??
         AppearancePreferences.defaults();
-    if (authentication != null) {
-      _buildControllers(session!);
-      return CustomerApp(
-        key: ValueKey('${authentication.session.id}:${_notificationUri ?? ''}'),
-        config: widget.config,
-        catalogController: _catalog,
-        marketplaceController: _marketplace,
-        cartController: _cart,
-        transactionController: _transactions,
-        serviceBookingController: _serviceBookings,
-        foodController: _food,
-        socialController: _social,
-        phase5Controller: _phase5,
-        communityMediaCoordinator: _communityMediaCoordinator,
-        socialRtcProviderFactory: widget.socialRtcProviderFactory,
-        accountPrivacyController: _accountPrivacy,
-        identityProfileController: _identityProfile,
-        sessionManagementController: _sessionManagement,
-        notificationPreferencesController: _notificationPreferences,
-        supportController: _support,
-        appearancePreferencesController: _appearancePreferences,
-        bootstrapController: _bootstrap,
-        consentController: _consent,
-        locationController: _location,
-        geocodingRemote: _geocoding,
-        locationStore: _locationStore,
-        initialUri: _notificationUri,
-        profileDisplayName: authentication.profile.displayName,
-        onSignOut: _signOut,
+    if (_signingOut) {
+      return MaterialApp(
+        debugShowCheckedModeBanner: false,
+        theme: Planext4uTheme.light,
+        home: Scaffold(
+          body: Center(
+            child: Semantics(
+              label: 'Signing out',
+              child: CircularProgressIndicator(),
+            ),
+          ),
+        ),
+      );
+    }
+    if (session != null &&
+        session.hasAuthorizedSession &&
+        authentication != null) {
+      _buildControllers(session);
+      return SocialAvatarUploadScope(
+        uploader: _avatarUploader!,
+        child: FranchiseBankAccessScope(
+          remote: _franchiseBank!,
+          child: CustomerApp(
+            key: ValueKey(
+              '${authentication.session.id}:${_notificationUri ?? ''}',
+            ),
+            config: widget.config,
+            advertisingCoordinator: _advertising,
+            catalogController: _catalog,
+            marketplaceController: _marketplace,
+            cartController: _cart,
+            transactionController: _transactions,
+            serviceBookingController: _serviceBookings,
+            foodController: _food,
+            socialController: _social,
+            phase5Controller: _phase5,
+            communityMediaCoordinator: _communityMediaCoordinator,
+            socialRtcProviderFactory:
+                widget.socialRtcProviderFactory ?? _socialRtcFactory,
+            accountPrivacyController: _accountPrivacy,
+            identityProfileController: _identityProfile,
+            sessionManagementController: _sessionManagement,
+            notificationPreferencesController: _notificationPreferences,
+            supportController: _support,
+            appearancePreferencesController: _appearancePreferences,
+            bootstrapController: _bootstrap,
+            consentController: _consent,
+            locationController: _location,
+            geocodingRemote: _geocoding,
+            locationStore: _locationStore,
+            initialUri: _notificationUri,
+            profileDisplayName: authentication.profile.displayName,
+            onSignOut: _signOut,
+          ),
+        ),
+      );
+    }
+    if (session != null &&
+        !session.hasAuthorizedSession &&
+        session.hasAccountPrivacySession) {
+      _buildAccountPrivacyOnly(session);
+      return MaterialApp(
+        key: ValueKey(
+          'account-privacy-only:${session.lifetimeEpoch}:${authentication?.session.id}',
+        ),
+        debugShowCheckedModeBanner: false,
+        theme: Planext4uTheme.light,
+        darkTheme: Planext4uTheme.dark,
+        themeMode: appearance.themeMode,
+        locale: appearance.locale,
+        localeListResolutionCallback: appLocaleListResolution,
+        supportedLocales: Planext4uLocalizations.supportedLocales,
+        localizationsDelegates: Planext4uLocalizations.localizationsDelegates,
+        home: AccountPrivacyScreen(
+          controller: _accountPrivacy!,
+          privacyOnly: true,
+          onSignOut: _signOut,
+        ),
       );
     }
     return MaterialApp(
@@ -381,6 +782,7 @@ class _CustomerRuntimeState extends State<CustomerRuntime> {
       theme: Planext4uTheme.light,
       darkTheme: Planext4uTheme.dark,
       themeMode: appearance.themeMode,
+      localeListResolutionCallback: appLocaleListResolution,
       supportedLocales: Planext4uLocalizations.supportedLocales,
       localizationsDelegates: Planext4uLocalizations.localizationsDelegates,
       builder: (context, child) => Planext4uAdaptiveAppBuilder(
@@ -394,7 +796,6 @@ class _CustomerRuntimeState extends State<CustomerRuntime> {
           : CustomerSignInScreen(
               session: session,
               firebaseAuth: widget.firebaseAuth,
-              firebaseFailure: widget.firebaseFailure,
               development:
                   widget.config.environment == AppEnvironment.development,
               onAuthenticated: _authenticated,
@@ -455,263 +856,56 @@ class CustomerSignInScreen extends StatefulWidget {
     required this.development,
     required this.onAuthenticated,
     this.firebaseAuth,
-    this.firebaseFailure,
     super.key,
   });
+
   final IdentitySessionController session;
   final FirebaseAuth? firebaseAuth;
-  final Object? firebaseFailure;
   final bool development;
   final Future<void> Function() onAuthenticated;
+
   @override
   State<CustomerSignInScreen> createState() => _CustomerSignInScreenState();
 }
 
 class _CustomerSignInScreenState extends State<CustomerSignInScreen> {
-  final _email = TextEditingController();
-  final _password = TextEditingController();
-  final _phone = TextEditingController();
-  final _otp = TextEditingController();
-  String? _phoneChallenge;
-  String? _message;
-  bool _busy = false;
+  late FirebasePhoneProvider? _phoneProvider = _newPhoneProvider();
+
+  FirebasePhoneProvider? _newPhoneProvider() => switch (widget.firebaseAuth) {
+    final auth? => FirebasePhoneProvider(auth),
+    null => null,
+  };
 
   @override
-  void dispose() {
-    _email.dispose();
-    _password.dispose();
-    _phone.dispose();
-    _otp.dispose();
-    super.dispose();
-  }
-
-  Future<void> _run(Future<void> Function() action) async {
-    if (_busy) return;
-    setState(() {
-      _busy = true;
-      _message = null;
-    });
-    try {
-      await action();
-      await widget.onAuthenticated();
-    } catch (_) {
-      if (mounted) {
-        setState(
-          () => _message =
-              'Sign-in could not be completed. Check your details and try again.',
-        );
-      }
-    } finally {
-      if (mounted) setState(() => _busy = false);
+  void didUpdateWidget(covariant CustomerSignInScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (oldWidget.firebaseAuth != widget.firebaseAuth) {
+      _phoneProvider = _newPhoneProvider();
     }
   }
-
-  Future<void> _emailSignIn() async {
-    final auth = widget.firebaseAuth;
-    if (auth == null) return;
-    await _run(() async {
-      await widget.session.signInWithEmail(
-        provider: FirebaseEmailProvider(auth),
-        email: _email.text,
-        secret: _password.text,
-      );
-    });
-  }
-
-  Future<void> _googleSignIn() async {
-    final auth = widget.firebaseAuth;
-    if (auth == null) return;
-    await _run(() async {
-      await widget.session.signInWithOAuth(
-        provider: FirebaseOAuthProvider(auth),
-        vendor: OAuthVendor.google,
-      );
-    });
-  }
-
-  Future<void> _appleSignIn() async {
-    final auth = widget.firebaseAuth;
-    if (auth == null) return;
-    await _run(() async {
-      await widget.session.signInWithOAuth(
-        provider: FirebaseOAuthProvider(auth),
-        vendor: OAuthVendor.apple,
-      );
-    });
-  }
-
-  Future<void> _requestOtp() async {
-    final auth = widget.firebaseAuth;
-    if (auth == null || _busy) return;
-    setState(() {
-      _busy = true;
-      _message = null;
-    });
-    try {
-      final provider = FirebasePhoneProvider(auth);
-      final challenge = await provider.requestCode(phoneNumber: _phone.text);
-      _phoneProvider = provider;
-      if (mounted) {
-        setState(() {
-          _phoneChallenge = challenge;
-          _message = 'Verification code sent.';
-        });
-      }
-    } catch (_) {
-      if (mounted) {
-        setState(() => _message = 'Could not send a verification code.');
-      }
-    } finally {
-      if (mounted) setState(() => _busy = false);
-    }
-  }
-
-  FirebasePhoneProvider? _phoneProvider;
-
-  Future<void> _verifyOtp() async {
-    final provider = _phoneProvider;
-    final challenge = _phoneChallenge;
-    if (provider == null || challenge == null) return;
-    await _run(() async {
-      await widget.session.signInWithPhoneOtp(
-        provider: provider,
-        challengeId: challenge,
-        code: _otp.text,
-      );
-    });
-  }
-
-  Future<void> _developmentSignIn() => _run(() async {
-    await widget.session.signInWithEmail(
-      provider: const _DevelopmentIdentityProvider(),
-      email: 'synthetic@local.invalid',
-      secret: 'development-only',
-    );
-  });
 
   @override
   Widget build(BuildContext context) {
-    final firebaseAvailable = widget.firebaseAuth != null;
-    return Scaffold(
-      appBar: AppBar(title: const Text('Sign in to Planext4u')),
-      body: SafeArea(
-        child: ListView(
-          padding: const EdgeInsets.all(Planext4uSpacing.x5),
-          children: [
-            Text(
-              'Your neighbourhood, in one place',
-              style: Theme.of(context).textTheme.headlineSmall,
-            ),
-            const SizedBox(height: Planext4uSpacing.x4),
-            if (!firebaseAvailable)
-              const Planext4uStatePanel(
-                state: Planext4uViewState.error,
-                title: 'Sign-in configuration unavailable',
-                message:
-                    'This build is missing its Firebase environment configuration.',
-              )
-            else ...[
-              TextField(
-                controller: _email,
-                keyboardType: TextInputType.emailAddress,
-                autofillHints: const [AutofillHints.email],
-                decoration: const InputDecoration(labelText: 'Email address'),
-              ),
-              const SizedBox(height: Planext4uSpacing.x3),
-              TextField(
-                controller: _password,
-                obscureText: true,
-                autofillHints: const [AutofillHints.password],
-                decoration: const InputDecoration(labelText: 'Password'),
-                onSubmitted: (_) => _emailSignIn(),
-              ),
-              const SizedBox(height: Planext4uSpacing.x3),
-              FilledButton(
-                onPressed: _busy ? null : _emailSignIn,
-                child: const Text('Sign in with email'),
-              ),
-              PasswordRecoveryButton(
-                emailController: _email,
-                provider: FirebaseEmailProvider(widget.firebaseAuth!),
-              ),
-              OutlinedButton(
-                onPressed: _busy ? null : _googleSignIn,
-                child: const Text('Continue with Google'),
-              ),
-              OutlinedButton(
-                onPressed: _busy ? null : _appleSignIn,
-                child: const Text('Continue with Apple'),
-              ),
-              const Divider(height: Planext4uSpacing.x6),
-              TextField(
-                controller: _phone,
-                keyboardType: TextInputType.phone,
-                autofillHints: const [AutofillHints.telephoneNumber],
-                decoration: const InputDecoration(
-                  labelText: 'Phone number with country code',
-                ),
-              ),
-              OutlinedButton(
-                onPressed: _busy ? null : _requestOtp,
-                child: const Text('Send verification code'),
-              ),
-              if (_phoneChallenge != null) ...[
-                TextField(
-                  controller: _otp,
-                  keyboardType: TextInputType.number,
-                  autofillHints: const [AutofillHints.oneTimeCode],
-                  maxLength: 8,
-                  decoration: const InputDecoration(
-                    labelText: 'Verification code',
-                  ),
-                ),
-                FilledButton(
-                  onPressed: _busy ? null : _verifyOtp,
-                  child: const Text('Verify and sign in'),
-                ),
-              ],
-            ],
-            if (widget.development) ...[
-              const Divider(height: Planext4uSpacing.x6),
-              OutlinedButton.icon(
-                onPressed: _busy ? null : _developmentSignIn,
-                icon: const Icon(Icons.science_outlined),
-                label: const Text('Continue with local development account'),
-              ),
-            ],
-            if (_message != null)
-              Padding(
-                padding: const EdgeInsets.only(top: Planext4uSpacing.x3),
-                child: Semantics(liveRegion: true, child: Text(_message!)),
-              ),
-            if (_busy) const LinearProgressIndicator(),
-          ],
-        ),
-      ),
+    final auth = widget.firebaseAuth;
+    return Planext4uSignInScreen(
+      key: ObjectKey(auth),
+      session: widget.session,
+      role: AppRole.customer,
+      development: widget.development,
+      developmentProviderToken: 'synthetic-customer',
+      emailProvider: auth == null ? null : FirebaseEmailProvider(auth),
+      phoneProvider: _phoneProvider,
+      oauthProvider: auth == null ? null : FirebaseOAuthProvider(auth),
+      allowApple: true,
+      onAuthenticated: widget.onAuthenticated,
     );
   }
-}
-
-final class _DevelopmentIdentityProvider implements EmailIdentityProvider {
-  const _DevelopmentIdentityProvider();
-  @override
-  Future<ProviderAssertion> authenticate({
-    required String email,
-    required String secret,
-  }) async => ProviderAssertion(
-    provider: IdentityProviderKind.local,
-    token: 'synthetic-customer',
-  );
-}
-
-abstract interface class CustomerLocationStore {
-  Future<ServiceLocation?> read();
-  Future<void> write(ServiceLocation value);
 }
 
 class CustomerApp extends StatefulWidget {
   const CustomerApp({
     required this.config,
+    this.advertisingCoordinator,
     this.catalogController,
     this.marketplaceController,
     this.cartController,
@@ -742,6 +936,7 @@ class CustomerApp extends StatefulWidget {
   });
 
   final AppConfig config;
+  final CustomerAdvertisingCoordinator? advertisingCoordinator;
   final CatalogController? catalogController;
   final MarketplaceController? marketplaceController;
   final CartController? cartController;
@@ -774,6 +969,8 @@ class CustomerApp extends StatefulWidget {
 }
 
 class _CustomerAppState extends State<CustomerApp> {
+  final _callNavigatorKey = GlobalKey<NavigatorState>();
+  final _locationGateKey = GlobalKey<_CustomerFtuxGateState>();
   late final NativePaymentProviderLauncher _paymentLauncher =
       NativePaymentProviderLauncher();
   late final _AuthenticatedSessionRequiredRemote _requiredRemote =
@@ -798,7 +995,7 @@ class _CustomerAppState extends State<CustomerApp> {
       TransactionController(
         remote: _requiredRemote,
         recoveryStore:
-            widget.paymentRecoveryStore ?? _EncryptedPaymentRecoveryStore(),
+            widget.paymentRecoveryStore ?? MemoryPaymentRecoveryStore(),
       );
   late final bool _ownsServiceBookings =
       widget.serviceBookingController == null;
@@ -841,20 +1038,57 @@ class _CustomerAppState extends State<CustomerApp> {
         : link is CustomerOrderLink
         ? CustomerDestination.activity
         : CustomerDestination.home;
+    final calls = widget.phase5Controller;
+    final rtcFactory = widget.socialRtcProviderFactory;
     return MaterialApp(
+      navigatorKey: _callNavigatorKey,
+      navigatorObservers: [
+        if (widget.advertisingCoordinator != null)
+          widget.advertisingCoordinator!.routeObserver,
+      ],
       debugShowCheckedModeBanner: false,
       title: 'Planext4u Customer',
       locale: widget.locale ?? appearance.locale,
       theme: Planext4uTheme.light,
       darkTheme: Planext4uTheme.dark,
       themeMode: appearance.themeMode,
+      localeListResolutionCallback: appLocaleListResolution,
       supportedLocales: Planext4uLocalizations.supportedLocales,
       localizationsDelegates: Planext4uLocalizations.localizationsDelegates,
       builder: (context, child) => Planext4uAdaptiveAppBuilder(
         dataSaver: appearance.dataSaver,
         forceReducedMotion: appearance.reduceMotion,
         minimumTextScale: appearance.textScale.minimumScale,
-        child: child ?? const SizedBox.shrink(),
+        child: calls != null && rtcFactory != null
+            ? SocialIncomingCallBanner(
+                controller: calls,
+                onOpen: (call) async {
+                  try {
+                    await widget.communityMediaCoordinator?.cancelVoice();
+                  } catch (_) {}
+                  final navigator = _callNavigatorKey.currentState;
+                  if (!mounted ||
+                      navigator == null ||
+                      !identical(widget.phase5Controller, calls) ||
+                      !identical(widget.socialRtcProviderFactory, rtcFactory) ||
+                      !call.expiresAt.isAfter(DateTime.now().toUtc())) {
+                    return;
+                  }
+                  final provider = rtcFactory();
+                  await navigator.push(
+                    MaterialPageRoute<void>(
+                      builder: (_) => SocialCallScreen(
+                        controller: calls,
+                        initialCall: call,
+                        rtcProvider: provider,
+                        incoming: true,
+                      ),
+                    ),
+                  );
+                },
+                child: child ?? const SizedBox.shrink(),
+              )
+            : child ?? const SizedBox.shrink(),
       ),
       home: AnimatedBuilder(
         animation: Listenable.merge([
@@ -867,7 +1101,76 @@ class _CustomerAppState extends State<CustomerApp> {
             label:
                 'Planext4u ${widget.config.environmentLabel} customer application',
             child: CustomerHomeScreen(
+              advertisementBuilder:
+                  widget.advertisingCoordinator?.buildPlacement,
               controller: _catalog,
+              deliveryArea: widget.locationController?.state.location?.label,
+              onChangeLocation:
+                  widget.locationController == null ||
+                      widget.geocodingRemote == null
+                  ? null
+                  : () async {
+                      final gate = _locationGateKey.currentState;
+                      if (gate != null) {
+                        gate.chooseNewLocation();
+                        return;
+                      }
+                      final location = widget.locationController!;
+                      final store = widget.locationStore;
+                      final candidate =
+                          await showModalBottomSheet<GeocodeCandidate>(
+                            context: context,
+                            isScrollControlled: true,
+                            showDragHandle: true,
+                            builder: (_) => _ManualLocationSheet(
+                              remote: widget.geocodingRemote!,
+                            ),
+                          );
+                      if (candidate == null ||
+                          !context.mounted ||
+                          !identical(location, widget.locationController) ||
+                          !identical(store, widget.locationStore)) {
+                        return;
+                      }
+                      await location.selectManual(
+                        candidate.toServiceLocation(DateTime.now()),
+                      );
+                      if (context.mounted &&
+                          identical(location, widget.locationController) &&
+                          identical(store, widget.locationStore) &&
+                          location.state.canContinue &&
+                          location.state.location != null) {
+                        try {
+                          await store?.write(location.state.location!);
+                        } catch (_) {
+                          if (context.mounted &&
+                              identical(location, widget.locationController) &&
+                              identical(store, widget.locationStore)) {
+                            ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+                              SnackBar(
+                                content: Text(
+                                  Planext4uLocalizations.of(
+                                    context,
+                                  ).locationOnboarding(
+                                    LocationOnboardingText.locationSaveFailed,
+                                  ),
+                                ),
+                              ),
+                            );
+                          }
+                        }
+                        if (context.mounted &&
+                            identical(location, widget.locationController) &&
+                            identical(store, widget.locationStore)) {
+                          final savedLocation = _catalog.locations;
+                          if (savedLocation?.scope.location != null) {
+                            savedLocation!.clear();
+                          } else {
+                            await _catalog.loadHome();
+                          }
+                        }
+                      }
+                    },
               initialDestination: destination,
               initialItemId: link is CustomerItemLink ? link.itemId : null,
               marketplaceController: _marketplace,
@@ -881,6 +1184,21 @@ class _CustomerAppState extends State<CustomerApp> {
               socialRtcProviderFactory: widget.socialRtcProviderFactory,
               accountPrivacyController: widget.accountPrivacyController,
               identityProfileController: widget.identityProfileController,
+              onPrivacyChoices:
+                  widget.consentController == null ||
+                      widget.bootstrapController == null
+                  ? null
+                  : () => Navigator.of(context).push(
+                      MaterialPageRoute<void>(
+                        builder: (_) => ConsentPreferencesScreen(
+                          controller: widget.consentController!,
+                          bootstrap: widget.bootstrapController!,
+                          advertisingPrivacyOptionsBuilder: widget
+                              .advertisingCoordinator
+                              ?.buildPrivacyOptions,
+                        ),
+                      ),
+                    ),
               sessionManagementController: widget.sessionManagementController,
               notificationPreferencesController:
                   widget.notificationPreferencesController,
@@ -909,6 +1227,7 @@ class _CustomerAppState extends State<CustomerApp> {
           Widget gated = content;
           if (consent != null && location != null && geocoding != null) {
             gated = _CustomerFtuxGate(
+              key: _locationGateKey,
               bootstrap: bootstrap.state.config,
               consent: consent,
               location: location,
@@ -936,6 +1255,7 @@ class _CustomerFtuxGate extends StatefulWidget {
     required this.geocoding,
     required this.child,
     this.locationStore,
+    super.key,
   });
 
   final BootstrapConfig bootstrap;
@@ -951,7 +1271,116 @@ class _CustomerFtuxGate extends StatefulWidget {
 
 class _CustomerFtuxGateState extends State<_CustomerFtuxGate> {
   bool _busy = false;
+  bool _continueWithoutLocation = false;
+  bool _restoringChoice = true;
+  int _scopeEpoch = 0;
   String? _error;
+
+  @override
+  void initState() {
+    super.initState();
+    unawaited(_restoreChoice());
+  }
+
+  Future<void> _restoreChoice() async {
+    final epoch = _scopeEpoch, store = widget.locationStore;
+    var skip = false;
+    try {
+      skip = await store?.readSkipChoice() ?? false;
+    } catch (_) {
+      // An unavailable preference requires a fresh explicit choice, never
+      // permission, coordinates or a barrier to the account/privacy routes.
+    }
+    if (!mounted ||
+        epoch != _scopeEpoch ||
+        !identical(store, widget.locationStore)) {
+      return;
+    }
+    setState(() {
+      _restoringChoice = false;
+      _continueWithoutLocation = skip;
+    });
+    if (skip) widget.location.retry();
+  }
+
+  Future<void> _skipLocation() async {
+    final epoch = ++_scopeEpoch, store = widget.locationStore;
+    setState(() {
+      _continueWithoutLocation = true;
+      _restoringChoice = false;
+      _busy = false;
+      _error = null;
+    });
+    // retry resets the selected fix and invalidates every older operation.
+    widget.location.retry();
+    try {
+      await store?.writeSkipChoice(true);
+    } catch (_) {
+      if (mounted &&
+          epoch == _scopeEpoch &&
+          identical(store, widget.locationStore)) {
+        ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+          SnackBar(
+            content: Text(
+              Planext4uLocalizations.of(
+                context,
+              ).locationOnboarding(LocationOnboardingText.choiceSaveFailed),
+            ),
+          ),
+        );
+      }
+    }
+  }
+
+  void chooseNewLocation() {
+    ++_scopeEpoch;
+    setState(() {
+      _continueWithoutLocation = false;
+      _restoringChoice = false;
+      _busy = false;
+      _error = null;
+    });
+    // Reopening the choice grants no permission and preserves the last durable
+    // choice until the user successfully selects a replacement or skips again.
+    widget.location.retry();
+  }
+
+  @override
+  void didUpdateWidget(covariant _CustomerFtuxGate oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!identical(oldWidget.consent, widget.consent) ||
+        !identical(oldWidget.location, widget.location) ||
+        !identical(oldWidget.locationStore, widget.locationStore)) {
+      _scopeEpoch++;
+      _continueWithoutLocation = false;
+      _busy = false;
+      _error = null;
+      _restoringChoice = true;
+      unawaited(_restoreChoice());
+    }
+  }
+
+  Widget _withLocationSkip(Widget content) => Scaffold(
+    body: SafeArea(
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Expanded(child: content),
+          Planext4uActionBar(
+            child: TextButton(
+              key: const ValueKey('continue-without-location'),
+              onPressed: _skipLocation,
+              child: Text(
+                Planext4uLocalizations.of(
+                  context,
+                ).locationOnboarding(LocationOnboardingText.skip),
+              ),
+            ),
+          ),
+        ],
+      ),
+    ),
+  );
 
   ConsentPolicy? get _locationPolicy {
     for (final policy in widget.bootstrap.consentPolicies) {
@@ -965,115 +1394,170 @@ class _CustomerFtuxGateState extends State<_CustomerFtuxGate> {
   Future<void> _grantLocationConsent() async {
     final policy = _locationPolicy;
     if (policy == null || _busy) return;
+    final consent = widget.consent;
+    final epoch = _scopeEpoch;
     setState(() {
       _busy = true;
       _error = null;
     });
     try {
-      await widget.consent.setConsent(
+      await consent.setConsent(
         purpose: ConsentPurpose.locationServiceability,
         granted: true,
         policyVersion: policy.policyVersion,
       );
     } catch (_) {
-      if (mounted) {
-        _error =
-            'Consent could not be saved. Check your connection and try again.';
+      if (mounted && epoch == _scopeEpoch) {
+        _error = 'CONSENT_SAVE_FAILED';
       }
     } finally {
-      if (mounted) setState(() => _busy = false);
+      if (mounted && epoch == _scopeEpoch) {
+        setState(() => _busy = false);
+      }
     }
   }
 
   Future<void> _useCurrentLocation() async {
-    await widget.location.useCurrentLocation();
-    await _saveSelectedLocation();
+    final location = widget.location;
+    final store = widget.locationStore;
+    final epoch = _scopeEpoch;
+    await location.useCurrentLocation();
+    if (!mounted || epoch != _scopeEpoch) return;
+    await _saveSelectedLocation(location, store);
   }
 
   Future<void> _chooseManualLocation() async {
+    final location = widget.location;
+    final store = widget.locationStore;
+    final epoch = _scopeEpoch;
     final candidate = await showModalBottomSheet<GeocodeCandidate>(
       context: context,
       isScrollControlled: true,
       showDragHandle: true,
       builder: (_) => _ManualLocationSheet(remote: widget.geocoding),
     );
-    if (candidate == null || !mounted) return;
-    await widget.location.selectManual(
-      candidate.toServiceLocation(DateTime.now()),
-    );
-    await _saveSelectedLocation();
+    if (candidate == null || !mounted || epoch != _scopeEpoch) return;
+    await location.selectManual(candidate.toServiceLocation(DateTime.now()));
+    if (!mounted || epoch != _scopeEpoch) return;
+    await _saveSelectedLocation(location, store);
   }
 
-  Future<void> _saveSelectedLocation() async {
-    final state = widget.location.state;
+  Future<void> _saveSelectedLocation(
+    LocationController location,
+    CustomerLocationStore? store,
+  ) async {
+    final epoch = _scopeEpoch;
+    final state = location.state;
     if (state.canContinue && state.location != null) {
-      await widget.locationStore?.write(state.location!);
+      try {
+        await store?.write(state.location!);
+      } catch (_) {
+        if (mounted &&
+            epoch == _scopeEpoch &&
+            identical(location, widget.location) &&
+            identical(store, widget.locationStore)) {
+          ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+            SnackBar(
+              content: Text(
+                Planext4uLocalizations.of(
+                  context,
+                ).locationOnboarding(LocationOnboardingText.locationSaveFailed),
+              ),
+            ),
+          );
+        }
+      }
     }
   }
 
   @override
   Widget build(BuildContext context) {
+    if (_continueWithoutLocation) return widget.child;
+    final copy = Planext4uLocalizations.of(context).locationOnboarding;
+    if (_restoringChoice) {
+      return _withLocationSkip(
+        SingleChildScrollView(
+          child: Planext4uStatePanel(
+            state: Planext4uViewState.loading,
+            title: copy(LocationOnboardingText.restoring),
+            message: copy(LocationOnboardingText.checkingPreferences),
+          ),
+        ),
+      );
+    }
     final policy = _locationPolicy;
     if (policy == null) {
-      return const Planext4uStatePanel(
-        state: Planext4uViewState.error,
-        title: 'Location policy unavailable',
-        message:
-            'Planext4u cannot request your location until the privacy policy is available.',
+      return _withLocationSkip(
+        SingleChildScrollView(
+          child: Planext4uStatePanel(
+            state: Planext4uViewState.error,
+            title: copy(LocationOnboardingText.policyUnavailable),
+            message: copy(LocationOnboardingText.policyUnavailableMessage),
+          ),
+        ),
       );
     }
     if (widget.consent.loading) {
-      return const Planext4uStatePanel(
-        state: Planext4uViewState.loading,
-        title: 'Loading privacy choices',
-        message: 'Checking your saved consent preferences.',
+      return _withLocationSkip(
+        SingleChildScrollView(
+          child: Planext4uStatePanel(
+            state: Planext4uViewState.loading,
+            title: copy(LocationOnboardingText.loadingPrivacy),
+            message: copy(LocationOnboardingText.checkingPreferences),
+          ),
+        ),
       );
     }
     if (!widget.consent.granted(
       ConsentPurpose.locationServiceability,
       policy.policyVersion,
     )) {
-      return SafeArea(
-        child: ListView(
-          padding: const EdgeInsets.all(Planext4uSpacing.x5),
-          children: [
-            const Icon(Icons.location_city_outlined, size: 64),
-            const SizedBox(height: Planext4uSpacing.x4),
-            Text(
-              'Find what is available nearby',
-              style: Theme.of(context).textTheme.headlineSmall,
-            ),
-            const SizedBox(height: Planext4uSpacing.x3),
-            const Text(
-              'With your permission, Planext4u uses a location you select only to check serviceability and show local sellers. You can choose GPS or search by locality/pincode.',
-            ),
-            const SizedBox(height: Planext4uSpacing.x5),
-            FilledButton.icon(
-              onPressed: _busy ? null : _grantLocationConsent,
-              icon: const Icon(Icons.check_circle_outline),
-              label: const Text('Allow serviceability check'),
-            ),
-            if (_error != null)
-              Padding(
-                padding: const EdgeInsets.only(top: Planext4uSpacing.x3),
-                child: Semantics(liveRegion: true, child: Text(_error!)),
+      return _withLocationSkip(
+        Planext4uReadingPane(
+          maxWidth: 520,
+          child: ListView(
+            padding: const EdgeInsets.fromLTRB(24, 40, 24, 20),
+            children: [
+              Planext4uPageLead(
+                title: copy(LocationOnboardingText.introTitle),
+                description: copy(LocationOnboardingText.introDescription),
+                icon: Icons.location_on_outlined,
+                illustrationTile: 0,
               ),
-            if (_busy) const LinearProgressIndicator(),
-          ],
+              const SizedBox(height: Planext4uSpacing.x6),
+              FilledButton.icon(
+                onPressed: _busy ? null : _grantLocationConsent,
+                icon: const Icon(Icons.check_circle_outline),
+                label: Text(copy(LocationOnboardingText.allowServiceability)),
+              ),
+              if (_error != null)
+                Padding(
+                  padding: const EdgeInsets.only(top: Planext4uSpacing.x3),
+                  child: Semantics(
+                    liveRegion: true,
+                    child: Text(copy(LocationOnboardingText.consentSaveFailed)),
+                  ),
+                ),
+              if (_busy) const LinearProgressIndicator(),
+            ],
+          ),
         ),
       );
     }
-    return LocationGateView(
-      state: widget.location.state,
-      onUseCurrent: () => unawaited(_useCurrentLocation()),
-      onChooseManual: () => unawaited(_chooseManualLocation()),
-      onRetry: widget.location.retry,
-      onOpenSettings: () => unawaited(
-        widget.location.state.status == LocationStatus.serviceDisabled
-            ? widget.location.openLocationSettings()
-            : widget.location.openAppSettings(),
+    if (widget.location.state.canContinue) return widget.child;
+    return _withLocationSkip(
+      LocationGateView(
+        state: widget.location.state,
+        onUseCurrent: () => unawaited(_useCurrentLocation()),
+        onChooseManual: () => unawaited(_chooseManualLocation()),
+        onRetry: widget.location.retry,
+        onOpenSettings: () => unawaited(
+          widget.location.state.status == LocationStatus.serviceDisabled
+              ? widget.location.openLocationSettings()
+              : widget.location.openAppSettings(),
+        ),
+        child: widget.child,
       ),
-      child: widget.child,
     );
   }
 }
@@ -1090,86 +1574,148 @@ class _ManualLocationSheetState extends State<_ManualLocationSheet> {
   final _query = TextEditingController();
   List<GeocodeCandidate> _items = const [];
   bool _loading = false;
-  String? _error;
+  bool _failed = false;
+  bool _searched = false;
+  int _queryEpoch = 0;
+
+  @override
+  void didUpdateWidget(covariant _ManualLocationSheet oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (identical(oldWidget.remote, widget.remote)) return;
+    ++_queryEpoch;
+    _query.clear();
+    _items = const [];
+    _failed = false;
+    _searched = false;
+    _loading = false;
+  }
 
   @override
   void dispose() {
+    ++_queryEpoch;
     _query.dispose();
     super.dispose();
   }
 
   Future<void> _search() async {
     if (_query.text.trim().length < 2 || _loading) return;
+    final query = _query.text.trim(), epoch = ++_queryEpoch;
+    final remote = widget.remote;
     setState(() {
       _loading = true;
-      _error = null;
+      _failed = false;
+      _searched = false;
     });
     try {
-      final values = await widget.remote.search(_query.text);
-      if (mounted) setState(() => _items = values);
+      final values = await remote.search(query);
+      if (mounted && epoch == _queryEpoch && identical(remote, widget.remote)) {
+        setState(() {
+          _items = values;
+          _searched = true;
+        });
+      }
     } catch (_) {
-      if (mounted) {
-        setState(() => _error = 'Locations could not be loaded. Try again.');
+      if (mounted && epoch == _queryEpoch) {
+        setState(() => _failed = true);
       }
     } finally {
-      if (mounted) setState(() => _loading = false);
+      if (mounted && epoch == _queryEpoch) setState(() => _loading = false);
     }
   }
 
   @override
-  Widget build(BuildContext context) => SafeArea(
-    child: Padding(
-      padding: EdgeInsets.fromLTRB(
-        Planext4uSpacing.x4,
-        Planext4uSpacing.x2,
-        Planext4uSpacing.x4,
-        MediaQuery.viewInsetsOf(context).bottom + Planext4uSpacing.x4,
-      ),
-      child: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Text(
-            'Choose locality or pincode',
-            style: Theme.of(context).textTheme.titleLarge,
-          ),
-          const SizedBox(height: Planext4uSpacing.x3),
-          TextField(
-            controller: _query,
-            autofocus: true,
-            textInputAction: TextInputAction.search,
-            decoration: const InputDecoration(
-              labelText: 'Locality or pincode',
-              prefixIcon: Icon(Icons.search),
-            ),
-            onSubmitted: (_) => _search(),
-          ),
-          FilledButton(
-            onPressed: _loading ? null : _search,
-            child: const Text('Search'),
-          ),
-          if (_loading) const LinearProgressIndicator(),
-          if (_error != null) Semantics(liveRegion: true, child: Text(_error!)),
-          if (!_loading &&
-              _error == null &&
-              _items.isEmpty &&
-              _query.text.trim().length >= 2)
-            const Text('No serviceable locations matched that search.'),
-          Flexible(
-            child: ListView.builder(
-              shrinkWrap: true,
-              itemCount: _items.length,
-              itemBuilder: (context, index) => ListTile(
-                leading: const Icon(Icons.place_outlined),
-                title: Text(_items[index].label),
-                onTap: () => Navigator.of(context).pop(_items[index]),
+  Widget build(BuildContext context) {
+    final copy = Planext4uLocalizations.of(context).locationOnboarding;
+    final bottom = MediaQuery.viewInsetsOf(context).bottom;
+    final height =
+        (MediaQuery.sizeOf(context).height -
+                bottom -
+                MediaQuery.paddingOf(context).top)
+            .clamp(0.0, double.infinity) *
+        .85;
+    return SafeArea(
+      child: Padding(
+        padding: EdgeInsets.only(bottom: bottom),
+        child: SizedBox(
+          height: height,
+          child: ListView(
+            keyboardDismissBehavior: ScrollViewKeyboardDismissBehavior.onDrag,
+            padding: const EdgeInsets.all(Planext4uSpacing.x4),
+            children: [
+              Semantics(
+                header: true,
+                child: Text(
+                  copy(LocationOnboardingText.manualTitle),
+                  style: Theme.of(context).textTheme.titleLarge,
+                ),
               ),
-            ),
+              const SizedBox(height: Planext4uSpacing.x3),
+              TextField(
+                controller: _query,
+                autofocus: true,
+                textInputAction: TextInputAction.search,
+                decoration: InputDecoration(
+                  labelText: copy(LocationOnboardingText.manualLabel),
+                  prefixIcon: const Icon(Icons.search),
+                ),
+                onChanged: (_) => setState(() {
+                  ++_queryEpoch;
+                  _items = const [];
+                  _failed = false;
+                  _searched = false;
+                  _loading = false;
+                }),
+                onSubmitted: (_) => _search(),
+              ),
+              FilledButton(
+                onPressed: _loading || _query.text.trim().length < 2
+                    ? null
+                    : _search,
+                child: Text(copy(LocationOnboardingText.search)),
+              ),
+              if (_loading) const LinearProgressIndicator(),
+              if (_failed)
+                Semantics(
+                  liveRegion: true,
+                  child: Text(copy(LocationOnboardingText.searchFailed)),
+                ),
+              if (!_loading &&
+                  !_failed &&
+                  _searched &&
+                  _items.isEmpty &&
+                  _query.text.trim().length >= 2)
+                Semantics(
+                  liveRegion: true,
+                  child: Text(copy(LocationOnboardingText.noMatches)),
+                ),
+              for (final candidate in _items)
+                ListTile(
+                  leading: const Planext4uIconTile(Icons.place_outlined),
+                  trailing: const Icon(Icons.chevron_right),
+                  title: Text(candidate.label),
+                  subtitle: candidate.source == 'GOOGLE_MAPS'
+                      ? Text(
+                          'Google Maps',
+                          maxLines: 1,
+                          softWrap: false,
+                          style: TextStyle(
+                            fontSize: 12,
+                            fontWeight: FontWeight.w400,
+                            color:
+                                Theme.of(context).brightness == Brightness.dark
+                                ? Colors.white
+                                : const Color(0xFF5E5E5E),
+                          ),
+                        )
+                      : null,
+                  onTap: () => Navigator.of(context).pop(candidate),
+                ),
+            ],
           ),
-        ],
+        ),
       ),
-    ),
-  );
+    );
+  }
 }
 
 final class _AuthenticatedSocialRequiredRemote implements SocialRemote {
@@ -1215,6 +1761,8 @@ final class _AuthenticatedServiceBookingRequiredRemote
   );
 
   @override
+  Future<List<CustomerAddress>> addresses() async => _required();
+  @override
   Future<List<ServiceOffering>> offerings({
     required String postalCode,
     String? categoryId,
@@ -1245,6 +1793,7 @@ final class _AuthenticatedServiceBookingRequiredRemote
   Future<ServiceBooking> create({
     required String holdId,
     required ServicePaymentMethod paymentMethod,
+    required String addressId,
   }) async => _required();
   @override
   Future<ServiceBooking> confirmPayment(ServiceBooking booking) async =>
@@ -1447,122 +1996,24 @@ final class _AuthenticatedSessionRequiredRemote
   }) async => _required();
 }
 
-final class _EncryptedPaymentRecoveryStore implements PaymentRecoveryStore {
-  _EncryptedPaymentRecoveryStore()
-    : _store = EncryptedRecordStore(
-        records: FileBinaryRecordStore(namespace: 'customer-payment-recovery'),
-        keyProvider: PlatformCacheKeyProvider(
-          namespace: 'planext4u.payment.recovery.v1',
-        ),
-        namespace: 'customer-payment-recovery',
-      );
-
-  static const _key = 'pending.payment';
-  final EncryptedRecordStore _store;
-
-  @override
-  Future<void> clear() => _store.delete(_key);
-
-  @override
-  Future<String?> read() async =>
-      (await _store.get<String>(_key, (value) => value! as String)).value;
-
-  @override
-  Future<void> save(String paymentId) {
-    final now = DateTime.now().toUtc();
-    return _store.put(
-      _key,
-      paymentId,
-      expiresAt: now.add(const Duration(days: 7)),
-      staleUntil: now.add(const Duration(days: 7)),
-    );
-  }
+EncryptedRecordStore _purchaseRecoveryRecords(
+  String kind,
+  IdentityAuthentication authentication,
+) {
+  final namespace =
+      'customer-$kind-purchase.${authentication.tenantId}.${authentication.country}.${authentication.identityId}'
+          .toLowerCase();
+  return EncryptedRecordStore(
+    records: FileBinaryRecordStore(namespace: namespace),
+    keyProvider: PlatformCacheKeyProvider(namespace: 'planext4u.$namespace.v1'),
+    namespace: namespace,
+  );
 }
 
-final class _EncryptedBootstrapCache implements BootstrapCache {
-  _EncryptedBootstrapCache()
-    : _store = EncryptedRecordStore(
-        records: FileBinaryRecordStore(namespace: 'customer-bootstrap'),
-        keyProvider: PlatformCacheKeyProvider(
-          namespace: 'planext4u.bootstrap.v1',
-        ),
-        namespace: 'customer-bootstrap',
-      );
-
-  static const _key = 'configuration';
-  final EncryptedRecordStore _store;
-
-  @override
-  Future<BootstrapConfig?> read() async => (await _store.get<BootstrapConfig>(
-    _key,
-    (value) => BootstrapConfig.fromJson(value),
-  )).value;
-
-  @override
-  Future<void> write(BootstrapConfig value) {
-    final now = DateTime.now().toUtc();
-    return _store.put(
-      _key,
-      value.toJson(),
-      expiresAt: now.add(const Duration(hours: 24)),
-      staleUntil: now.add(const Duration(days: 7)),
-    );
-  }
-}
-
-final class _EncryptedLocationStore implements CustomerLocationStore {
-  _EncryptedLocationStore()
-    : _store = EncryptedRecordStore(
-        records: FileBinaryRecordStore(namespace: 'customer-selected-location'),
-        keyProvider: PlatformCacheKeyProvider(
-          namespace: 'planext4u.location.v1',
-        ),
-        namespace: 'customer-selected-location',
-      );
-
-  static const _key = 'serviceability.location';
-  final EncryptedRecordStore _store;
-
-  @override
-  Future<ServiceLocation?> read() async =>
-      (await _store.get<ServiceLocation>(_key, (value) {
-        if (value is! Map<String, Object?> ||
-            value['latitude'] is! num ||
-            value['longitude'] is! num ||
-            value['accuracy_metres'] is! num ||
-            value['captured_at'] is! String ||
-            value['label'] is! String) {
-          throw const FormatException('Stored location is invalid.');
-        }
-        final capturedAt = DateTime.tryParse(value['captured_at']! as String);
-        if (capturedAt == null) {
-          throw const FormatException('Stored location time is invalid.');
-        }
-        return ServiceLocation(
-          latitude: (value['latitude']! as num).toDouble(),
-          longitude: (value['longitude']! as num).toDouble(),
-          accuracyMetres: (value['accuracy_metres']! as num).toDouble(),
-          capturedAt: capturedAt.toUtc(),
-          label: value['label']! as String,
-          postalCode: value['postal_code'] as String?,
-        );
-      })).value;
-
-  @override
-  Future<void> write(ServiceLocation value) {
-    final now = DateTime.now().toUtc();
-    return _store.put(
-      _key,
-      {
-        'latitude': value.latitude,
-        'longitude': value.longitude,
-        'accuracy_metres': value.accuracyMetres,
-        'captured_at': value.capturedAt.toIso8601String(),
-        'label': value.label,
-        if (value.postalCode != null) 'postal_code': value.postalCode,
-      },
-      expiresAt: now.add(const Duration(days: 30)),
-      staleUntil: now.add(const Duration(days: 30)),
-    );
-  }
-}
+Future<void> _purgePurchaseRecovery(
+  FoodPendingPurchaseStore? food,
+  ServiceBookingPendingPurchaseStore? services,
+) => Future.wait<void>([
+  if (food != null) food.closeAndPurge(),
+  if (services != null) services.closeAndPurge(),
+]);

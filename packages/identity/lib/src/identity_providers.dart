@@ -9,6 +9,12 @@ abstract interface class PhoneOtpProvider {
   });
 }
 
+/// Automatic device verification still yields a provider assertion that the
+/// backend verifies. It does not bypass platform authentication.
+abstract interface class AutomaticPhoneOtpProvider implements PhoneOtpProvider {
+  bool isAutomaticallyVerified(String challengeId);
+}
+
 abstract final class PhoneOtpPolicy {
   static bool isValidPhoneNumber(String value) =>
       RegExp(r'^\+[1-9][0-9]{7,14}$').hasMatch(value.trim());

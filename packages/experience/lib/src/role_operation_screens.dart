@@ -3,6 +3,7 @@ import 'dart:typed_data';
 import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
+import 'package:planext4u_api_client/planext4u_api_client.dart';
 import 'package:planext4u_design_system/planext4u_design_system.dart';
 import 'package:planext4u_identity/planext4u_identity.dart';
 
@@ -11,15 +12,30 @@ import 'account_privacy_screen.dart';
 import 'appearance_preferences.dart';
 import 'appearance_preferences_screen.dart';
 import 'catalog.dart';
+import 'bank_verification.dart';
+import 'vendor_bank_replacement_panel.dart';
+import 'vendor_carrier_handoff_dialog.dart';
+import 'vendor_money_input.dart';
+import 'vendor_promotion_review_panel.dart';
 import 'identity_profile.dart';
 import 'identity_profile_screen.dart';
 import 'notification_preferences.dart';
 import 'notification_preferences_screen.dart';
+import 'private_media_adapters.dart';
+import 'onboarding_documents.dart';
 import 'role_operations.dart';
+import 'phase5.dart' show isEmergencyDescriptionValid;
+import 'emergency_services_notice.dart';
+import 'localization.dart';
+import 'shipment_fulfillment_screens.dart';
 import 'role_shell.dart';
+import 'franchise_bank_screen.dart';
 import 'session_management_screen.dart';
 import 'support.dart';
 import 'support_screen.dart';
+
+typedef VendorServiceEvidenceCapture =
+    Future<String?> Function(VendorWorkItem item);
 
 typedef RiderEvidenceCapture = Future<String?> Function(RiderTask task);
 typedef RiderSignatureEvidenceUpload =
@@ -28,11 +44,24 @@ typedef RiderNavigationAction = Future<void> Function(RiderTask task);
 
 enum _RiderTaskView { offers, active, history }
 
+enum _VendorOrderKind { all, product, food }
+
+String _operationStatus(String value) => value
+    .split('_')
+    .where((word) => word.isNotEmpty)
+    .map((word) => '${word[0]}${word.substring(1).toLowerCase()}')
+    .join(' ');
+
+String _operationReference(String value) =>
+    '#${(value.length > 8 ? value.substring(0, 8) : value).toUpperCase()}';
+
 final class VendorOperationsView extends StatefulWidget {
   const VendorOperationsView({
     required this.controller,
     required this.destination,
     this.onboardingProvider,
+    this.bankVerificationController,
+    this.serviceEvidenceCapture,
     this.zonePolicyVersion = 'zone-policy-v1',
     this.identityProfileController,
     this.sessionManagementController,
@@ -45,6 +74,8 @@ final class VendorOperationsView extends StatefulWidget {
   final VendorOperationsController controller;
   final RoleDestination destination;
   final VendorOnboardingProvider? onboardingProvider;
+  final BankVerificationController? bankVerificationController;
+  final VendorServiceEvidenceCapture? serviceEvidenceCapture;
   final String zonePolicyVersion;
   final IdentityProfileController? identityProfileController;
   final IdentitySessionManagementController? sessionManagementController;
@@ -58,23 +89,31 @@ final class VendorOperationsView extends StatefulWidget {
 }
 
 class _VendorOperationsViewState extends State<VendorOperationsView> {
-  final _catalogName = TextEditingController(text: 'Deep cleaning');
-  final _catalogDescription = TextEditingController(
-    text: 'Verified home deep-cleaning service',
-  );
-  final _catalogSku = TextEditingController(text: 'CLEAN-DEEP-001');
-  final _catalogAmount = TextEditingController(text: '20000');
-  final _promotionTitle = TextEditingController(text: 'Local launch offer');
-  final _promotionBudget = TextEditingController(text: '100000');
+  final _catalogName = TextEditingController();
+  final _catalogDescription = TextEditingController();
+  final _catalogSku = TextEditingController();
+  final _catalogAmount = TextEditingController();
+  VendorCatalogDraft? _loadedCatalogDraft;
+  final _promotionTitle = TextEditingController();
+  final _promotionBudget = TextEditingController();
+  VendorPromotionDraft? _loadedPromotionDraft;
   final _promotionDays = TextEditingController(text: '7');
+  bool _promotionInvalid = false;
   String _catalogKind = 'SERVICE';
   bool _onboardingBusy = false;
+  bool _editingVendorIdentity = false;
+  Future<void>? _rejectedDocumentReset;
   String? _onboardingMessage;
+  bool _queueActionBusy = false;
+  _VendorOrderKind _orderKind = _VendorOrderKind.all;
+  DialogRoute<void>? _carrierDialog;
+  final Map<String, String> _serviceEvidence = {};
 
   @override
   void initState() {
     super.initState();
     widget.controller.addListener(_changed);
+    _restoreVendorDrafts();
     if (widget.controller.state.status == OperationsStatus.idle) {
       unawaited(widget.controller.loadAll());
     }
@@ -87,8 +126,13 @@ class _VendorOperationsViewState extends State<VendorOperationsView> {
   void didUpdateWidget(VendorOperationsView oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.controller != widget.controller) {
+      _dismissCarrierHandoff();
       oldWidget.controller.removeListener(_changed);
       widget.controller.addListener(_changed);
+      _loadedCatalogDraft = null;
+      _loadedPromotionDraft = null;
+      _promotionInvalid = false;
+      _restoreVendorDrafts();
     }
     if (oldWidget.destination.id != widget.destination.id &&
         widget.destination.id == 'earnings') {
@@ -98,6 +142,7 @@ class _VendorOperationsViewState extends State<VendorOperationsView> {
 
   @override
   void dispose() {
+    _dismissCarrierHandoff();
     widget.controller.removeListener(_changed);
     _catalogName.dispose();
     _catalogDescription.dispose();
@@ -109,47 +154,107 @@ class _VendorOperationsViewState extends State<VendorOperationsView> {
     super.dispose();
   }
 
+  void _restoreVendorDrafts() {
+    final draft = widget.controller.state.catalogDraft;
+    if (draft != null && !identical(draft, _loadedCatalogDraft)) {
+      _loadedCatalogDraft = draft;
+      _catalogKind = draft.kind;
+      _catalogName.text = draft.name;
+      _catalogDescription.text = draft.description;
+      _catalogSku.text = draft.sku;
+      _catalogAmount.text = VendorMoneyInput.format(draft.amountMinor);
+    }
+    final promotion = widget.controller.state.promotionDraft;
+    if (promotion != null && !identical(promotion, _loadedPromotionDraft)) {
+      _loadedPromotionDraft = promotion;
+      _promotionTitle.text = promotion.title;
+      _promotionBudget.text = VendorMoneyInput.format(promotion.budgetMinor);
+      _promotionDays.text = '${promotion.durationDays}';
+    }
+  }
+
   void _changed() {
-    if (mounted) setState(() {});
+    if (mounted) {
+      _restoreVendorDrafts();
+      setState(() {});
+    }
   }
 
   @override
   Widget build(BuildContext context) {
     final state = widget.controller.state;
+    final l10n = Planext4uLocalizations.of(context);
+    final privacy = widget.accountPrivacyController;
+    final privacyEntry = widget.destination.id == 'profile' && privacy != null
+        ? AccountPrivacyEntry(
+            key: const ValueKey('vendor-account-privacy'),
+            controller: privacy,
+          )
+        : null;
     if (state.status == OperationsStatus.loading && state.application == null) {
-      return const Planext4uStatePanel(
-        state: Planext4uViewState.loading,
-        title: 'Loading vendor workspace',
-        message: 'Restoring your verified business state.',
+      return _workspaceStateWithPrivacy(
+        const Planext4uStatePanel(
+          state: Planext4uViewState.loading,
+          title: 'Loading vendor workspace',
+          message: 'Restoring your verified business state.',
+        ),
+        privacyEntry,
       );
     }
     if (state.application == null && state.status == OperationsStatus.offline) {
-      return Planext4uStatePanel(
-        state: Planext4uViewState.offline,
-        title: 'Vendor workspace is offline',
-        message: 'Reconnect to restore your verified business workspace.',
-        actionLabel: 'Try again',
-        onAction: widget.controller.loadAll,
+      return _workspaceStateWithPrivacy(
+        Planext4uStatePanel(
+          state: Planext4uViewState.offline,
+          title: 'Vendor workspace is offline',
+          message: 'Reconnect to restore your verified business workspace.',
+          actionLabel: 'Try again',
+          onAction: widget.controller.loadAll,
+        ),
+        privacyEntry,
       );
     }
     if (state.application == null && state.status == OperationsStatus.failure) {
-      return Planext4uStatePanel(
-        state: Planext4uViewState.error,
-        title: 'Vendor workspace unavailable',
-        message: 'The workspace could not be loaded safely.',
-        actionLabel: 'Try again',
-        onAction: widget.controller.loadAll,
+      return _workspaceStateWithPrivacy(
+        Planext4uStatePanel(
+          state: Planext4uViewState.error,
+          title: 'Vendor workspace unavailable',
+          message: 'We couldn’t load your workspace. Try again.',
+          actionLabel: 'Try again',
+          onAction: widget.controller.loadAll,
+        ),
+        privacyEntry,
       );
     }
     return RefreshIndicator(
       onRefresh: widget.destination.id == 'earnings'
           ? widget.controller.loadSettlements
+          : const {'orders', 'bookings'}.contains(widget.destination.id)
+          ? widget.controller.refreshQueue
           : widget.controller.loadAll,
       child: ListView(
         key: ValueKey('vendor-${widget.destination.id}-view'),
         padding: const EdgeInsets.all(Planext4uSpacing.x4),
         children: [
-          if (state.message != null) _message(state.message!, state.status),
+          ?privacyEntry,
+          if (state.promotionMessage case final message?)
+            Padding(
+              padding: const EdgeInsets.only(bottom: Planext4uSpacing.x3),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Semantics(
+                    liveRegion: true,
+                    child: Text(l10n.vendorPromotion(message)),
+                  ),
+                  TextButton(
+                    onPressed: widget.controller.loadAll,
+                    child: Text(l10n.retry),
+                  ),
+                ],
+              ),
+            )
+          else if (state.message != null)
+            _message(state.message!, state.status),
           switch (widget.destination.id) {
             'overview' => _overview(state),
             'orders' => _orders(state),
@@ -188,37 +293,218 @@ class _VendorOperationsViewState extends State<VendorOperationsView> {
     final lowStock = state.catalog
         .where((item) => item.stock < 5)
         .toList(growable: false);
+    final theme = Theme.of(context);
+    final activeQueueLoaded =
+        state.queueView == VendorQueueView.active &&
+        state.queueStatus == OperationsStatus.ready;
+    final nextItem = application.verified && activeQueueLoaded
+        ? state.work
+              .where(
+                (item) =>
+                    item.allowedActions.isNotEmpty &&
+                    RoleWorkspaceNavigation.action(
+                          context,
+                          _isBooking(item) ? 'bookings' : 'orders',
+                        ) !=
+                        null,
+              )
+              .firstOrNull
+        : null;
+    final shortcuts = <Widget>[
+      if (application.verified) ...[
+        ?_workspaceLink(
+          id: 'orders',
+          title: 'Product and food orders',
+          description: activeQueueLoaded
+              ? '${state.work.where((item) => !_isBooking(item)).length} active'
+              : 'Review the order queue',
+          icon: Icons.receipt_long_outlined,
+        ),
+        ?_workspaceLink(
+          id: 'bookings',
+          title: 'Service bookings',
+          description: activeQueueLoaded
+              ? '${state.work.where(_isBooking).length} active'
+              : 'Review appointment requests',
+          icon: Icons.event_available_outlined,
+        ),
+        ?_workspaceLink(
+          id: 'catalog',
+          title: 'Catalog and stock',
+          description: 'Manage what customers can buy or book',
+          icon: Icons.inventory_2_outlined,
+        ),
+        ?_workspaceLink(
+          id: 'earnings',
+          title: 'Earnings and settlements',
+          description: 'Review earnings and payout status',
+          icon: Icons.account_balance_wallet_outlined,
+        ),
+      ] else
+        ?_workspaceLink(
+          id: 'profile',
+          title: 'Continue business verification',
+          description: 'Check your documents, service zones and bank details',
+          icon: Icons.fact_check_outlined,
+        ),
+    ];
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        _statusHeader(
-          application.businessName,
-          application.status,
-          application.verified,
-        ),
+        if (nextItem != null) ...[
+          Semantics(
+            container: true,
+            button: true,
+            child: Material(
+              color: theme.colorScheme.primary,
+              borderRadius: BorderRadius.circular(Planext4uRadii.card),
+              clipBehavior: Clip.antiAlias,
+              child: InkWell(
+                key: const ValueKey('vendor-next-work'),
+                onTap: () =>
+                    _showWorkDetails(nextItem, owner: widget.controller),
+                child: Padding(
+                  padding: const EdgeInsets.all(Planext4uSpacing.x4),
+                  child: Row(
+                    children: [
+                      Expanded(
+                        child: Column(
+                          crossAxisAlignment: CrossAxisAlignment.start,
+                          children: [
+                            Text(
+                              'Next in queue',
+                              style: theme.textTheme.labelLarge?.copyWith(
+                                color: theme.colorScheme.onPrimary,
+                              ),
+                            ),
+                            const SizedBox(height: 4),
+                            Text(
+                              nextItem.title.isNotEmpty
+                                  ? nextItem.title
+                                  : (_isBooking(nextItem)
+                                        ? 'Service booking'
+                                        : 'Order'),
+                              style: theme.textTheme.headlineSmall?.copyWith(
+                                color: theme.colorScheme.onPrimary,
+                              ),
+                            ),
+                            const SizedBox(height: 6),
+                            Text(
+                              '${_operationStatus(nextItem.status)} · ${nextItem.total.display()}',
+                              style: theme.textTheme.labelMedium?.copyWith(
+                                color: theme.colorScheme.onPrimary,
+                              ),
+                            ),
+                          ],
+                        ),
+                      ),
+                      const SizedBox(width: Planext4uSpacing.x3),
+                      Planext4uIconTile(
+                        Icons.arrow_forward_rounded,
+                        background: theme.colorScheme.onPrimary.withValues(
+                          alpha: .16,
+                        ),
+                        foreground: theme.colorScheme.onPrimary,
+                      ),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+          ),
+          const SizedBox(height: Planext4uSpacing.x3),
+        ],
+        if (!application.verified)
+          _statusHeader(application.businessName, application.status, false)
+        else
+          Planext4uSectionCard(
+            title: application.businessName,
+            icon: Icons.storefront_outlined,
+            trailing: Tooltip(
+              message: 'Verified business',
+              child: Icon(
+                Icons.verified_rounded,
+                color: theme.colorScheme.primary,
+                size: 22,
+              ),
+            ),
+            child: LayoutBuilder(
+              builder: (context, constraints) {
+                final stack =
+                    constraints.maxWidth < 250 ||
+                    MediaQuery.textScalerOf(context).scale(1) >= 1.5;
+                final totals = [
+                  _overviewTotal('Sales', sales?.display() ?? '—'),
+                  _overviewTotal(
+                    'Active work',
+                    state.dashboard['open_work_items'] ??
+                        (activeQueueLoaded ? state.work.length : '—'),
+                  ),
+                ];
+                return Flex(
+                  direction: stack ? Axis.vertical : Axis.horizontal,
+                  crossAxisAlignment: stack
+                      ? CrossAxisAlignment.stretch
+                      : CrossAxisAlignment.start,
+                  spacing: Planext4uSpacing.x2,
+                  children: [
+                    for (final total in totals)
+                      if (stack) total else Expanded(child: total),
+                  ],
+                );
+              },
+            ),
+          ),
+        if (shortcuts.isNotEmpty) ...[
+          const SizedBox(height: Planext4uSpacing.x4),
+          Planext4uDetailGroup(
+            title: 'Business operations',
+            children: shortcuts,
+          ),
+        ],
         const SizedBox(height: Planext4uSpacing.x4),
-        Wrap(
-          spacing: Planext4uSpacing.x3,
-          runSpacing: Planext4uSpacing.x3,
-          children: [
-            _metric(
-              'Catalog',
-              state.dashboard['catalog_items'] ?? state.catalog.length,
+        const Planext4uSectionHeader(title: 'Business snapshot'),
+        const SizedBox(height: Planext4uSpacing.x2),
+        Card(
+          child: Padding(
+            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 4),
+            child: LayoutBuilder(
+              builder: (context, constraints) {
+                final stack =
+                    constraints.maxWidth < 288 ||
+                    MediaQuery.textScalerOf(context).scale(1) >= 1.5;
+                final metrics = [
+                  _overviewTotal(
+                    'Low stock',
+                    state.dashboard['low_stock_items'] ?? lowStock.length,
+                  ),
+                  _overviewTotal(
+                    'Catalog',
+                    state.dashboard['catalog_items'] ?? state.catalog.length,
+                  ),
+                  _overviewTotal('Points', state.dashboard['points'] ?? '—'),
+                ];
+                if (stack) {
+                  return Column(
+                    crossAxisAlignment: CrossAxisAlignment.stretch,
+                    children: metrics,
+                  );
+                }
+                return Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    for (final metric in metrics) Expanded(child: metric),
+                  ],
+                );
+              },
             ),
-            _metric('Low stock', state.dashboard['low_stock_items'] ?? 0),
-            _metric(
-              'Open work',
-              state.dashboard['open_work_items'] ?? state.work.length,
-            ),
-            _metric('Points', state.dashboard['points'] ?? 0),
-            _metric('Sales', sales?.display() ?? '—'),
-          ],
+          ),
         ),
         if (recommendations.isNotEmpty) ...[
           const SizedBox(height: Planext4uSpacing.x4),
           Planext4uSectionCard(
             title: 'Recommended next steps',
-            subtitle: 'Generated from the latest server dashboard snapshot.',
+            subtitle: 'A few ways to keep your business moving.',
             child: Column(
               children: [
                 for (final recommendation in recommendations)
@@ -254,17 +540,56 @@ class _VendorOperationsViewState extends State<VendorOperationsView> {
             ),
           ),
         ],
-        const SizedBox(height: Planext4uSpacing.x4),
-        FilledButton.icon(
-          onPressed: widget.controller.createPromotion,
-          icon: const Icon(Icons.campaign_outlined),
-          label: const Text('Create local promotion'),
-        ),
-        const SizedBox(height: Planext4uSpacing.x2),
-        const Text(
-          'Analytics are derived from immutable orders and settlement records. No customer contact data is shown here.',
-        ),
       ],
+    );
+  }
+
+  Widget _overviewTotal(String label, Object value) {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    return Padding(
+      padding: const EdgeInsets.symmetric(vertical: Planext4uSpacing.x2),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Text(
+            label,
+            style: theme.textTheme.labelLarge?.copyWith(
+              color: colors.onSurfaceVariant,
+            ),
+          ),
+          const SizedBox(height: 3),
+          Text(
+            '$value',
+            style: theme.textTheme.headlineMedium?.copyWith(
+              color: colors.primary,
+              fontFeatures: Planext4uTextStyles.identifier.fontFeatures,
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget? _workspaceLink({
+    required String id,
+    required String title,
+    required String description,
+    required IconData icon,
+  }) {
+    final open = RoleWorkspaceNavigation.action(context, id);
+    if (open == null) return null;
+    return ListTile(
+      key: ValueKey('vendor-overview-$id'),
+      contentPadding: EdgeInsets.zero,
+      leading: Planext4uIconTile(icon, size: 34),
+      title: Text(title),
+      subtitle: Text(description),
+      trailing: const ExcludeSemantics(
+        child: Icon(Icons.chevron_right_rounded),
+      ),
+      onTap: open,
     );
   }
 
@@ -281,14 +606,25 @@ class _VendorOperationsViewState extends State<VendorOperationsView> {
   Widget _orders(VendorOperationsState state) => _workQueue(
     state,
     title: 'Orders',
-    emptyMessage: 'Product and food order work will appear here.',
-    include: (item) => !_isBooking(item),
+    emptyMessage: switch (_orderKind) {
+      _VendorOrderKind.all => 'Product and food orders will appear here.',
+      _VendorOrderKind.product => 'Product orders will appear here.',
+      _VendorOrderKind.food => 'Food orders will appear here.',
+    },
+    include: (item) =>
+        !_isBooking(item) &&
+        switch (_orderKind) {
+          _VendorOrderKind.all => true,
+          _VendorOrderKind.product => item.referenceType != 'FOOD',
+          _VendorOrderKind.food => item.referenceType == 'FOOD',
+        },
+    showOrderTypes: true,
   );
 
   Widget _bookings(VendorOperationsState state) => _workQueue(
     state,
     title: 'Service bookings',
-    emptyMessage: 'Accepted service bookings will appear here.',
+    emptyMessage: 'Service requests and accepted bookings will appear here.',
     include: _isBooking,
   );
 
@@ -301,6 +637,7 @@ class _VendorOperationsViewState extends State<VendorOperationsView> {
     required String title,
     required String emptyMessage,
     required bool Function(VendorWorkItem item) include,
+    bool showOrderTypes = false,
   }) {
     if (state.application?.verified != true) {
       return const Planext4uStatePanel(
@@ -311,124 +648,599 @@ class _VendorOperationsViewState extends State<VendorOperationsView> {
       );
     }
     final work = state.work.where(include).toList(growable: false);
-    if (work.isEmpty) {
-      return Planext4uStatePanel(
-        state: Planext4uViewState.empty,
-        title: 'No active $title',
-        message: emptyMessage,
-      );
-    }
+    final history = state.queueView == VendorQueueView.history;
+    final loading = state.queueStatus == OperationsStatus.loading;
+    final failed =
+        state.queueStatus == OperationsStatus.failure ||
+        state.queueStatus == OperationsStatus.offline;
+    final canAct = !history && !loading && !failed;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        Planext4uSectionHeader(
-          title: title,
-          subtitle: 'Only server-allowed transitions are available.',
-        ),
-        const SizedBox(height: Planext4uSpacing.x3),
-        for (final item in work)
-          Card(
-            child: ListTile(
-              title: Text('${item.referenceType} • ${item.status}'),
-              subtitle: Text(
-                '${item.customerLabel} • ${item.total.display()}\n'
-                '${item.referenceId.isEmpty ? item.id : item.referenceId}',
+        if (widget.controller.supportsQueueHistory) ...[
+          Planext4uSectionPicker<VendorQueueView>(
+            key: const ValueKey('vendor-queue-view'),
+            choices: const [
+              (
+                value: VendorQueueView.active,
+                label: 'Active',
+                icon: Icons.pending_actions_outlined,
               ),
-              isThreeLine: true,
-              onTap: () => _showWorkDetails(item),
-              trailing: item.allowedActions.isEmpty
-                  ? const Icon(Icons.chevron_right)
-                  : PopupMenuButton<String>(
-                      tooltip: 'Available server actions',
-                      onSelected: (status) =>
-                          widget.controller.transitionWork(item, status),
-                      itemBuilder: (_) => [
-                        for (final action in item.allowedActions)
-                          PopupMenuItem(
-                            value: action,
-                            child: Text(action.replaceAll('_', ' ')),
-                          ),
-                      ],
-                    ),
+              (
+                value: VendorQueueView.history,
+                label: 'History',
+                icon: Icons.history_rounded,
+              ),
+            ],
+            selected: state.queueView,
+            onChanged: _queueActionBusy || widget.controller.queueCommandBusy
+                ? null
+                : (view) => unawaited(widget.controller.selectQueueView(view)),
+          ),
+          const SizedBox(height: Planext4uSpacing.x3),
+        ],
+        if (showOrderTypes) ...[
+          Wrap(
+            key: const ValueKey('vendor-order-kinds'),
+            spacing: Planext4uSpacing.x2,
+            children: [
+              for (final (kind, label) in const [
+                (_VendorOrderKind.all, 'All orders'),
+                (_VendorOrderKind.product, 'Products'),
+                (_VendorOrderKind.food, 'Food'),
+              ])
+                ChoiceChip(
+                  label: Text(label),
+                  selected: _orderKind == kind,
+                  onSelected: (_) => setState(() => _orderKind = kind),
+                ),
+            ],
+          ),
+          const SizedBox(height: Planext4uSpacing.x3),
+        ],
+        if (loading)
+          const Padding(
+            padding: EdgeInsets.symmetric(vertical: Planext4uSpacing.x3),
+            child: LinearProgressIndicator(
+              semanticsLabel: 'Loading vendor queue',
             ),
           ),
+        if (failed)
+          Planext4uStatePanel(
+            state: state.queueStatus == OperationsStatus.offline
+                ? Planext4uViewState.offline
+                : Planext4uViewState.error,
+            title: history ? 'History unavailable' : 'Active queue unavailable',
+            message: state.queueMessage ?? 'Refresh this queue to try again.',
+            actionLabel: 'Try again',
+            onAction: widget.controller.refreshQueue,
+          ),
+        if (work.isEmpty && !loading && !failed)
+          Planext4uStatePanel(
+            state: Planext4uViewState.empty,
+            title: history ? 'No $title history' : 'No active $title',
+            message: history
+                ? 'Completed, cancelled and declined work will appear here.'
+                : emptyMessage,
+          ),
+        for (final item in work) ...[
+          const SizedBox(height: 8),
+          _queueCard(item, canAct: canAct),
+        ],
       ],
     );
   }
 
-  Future<void> _showWorkDetails(VendorWorkItem item) =>
-      showModalBottomSheet<void>(
-        context: context,
-        isScrollControlled: true,
-        showDragHandle: true,
-        builder: (sheetContext) => SafeArea(
-          child: SingleChildScrollView(
-            padding: const EdgeInsets.fromLTRB(
-              Planext4uSpacing.x4,
-              0,
-              Planext4uSpacing.x4,
-              Planext4uSpacing.x4,
+  Widget _queueCard(VendorWorkItem item, {required bool canAct}) {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    final booking = _isBooking(item);
+    final title = item.title.isEmpty
+        ? _operationStatus(item.referenceType)
+        : item.title;
+    final reference = _operationReference(
+      item.referenceId.isEmpty ? item.id : item.referenceId,
+    );
+    final subtitle = item.customerLabel.isEmpty
+        ? reference
+        : '${item.customerLabel} · $reference';
+    final tone = switch (item.status) {
+      'COMPLETED' || 'DELIVERED' => Planext4uStatusTone.success,
+      'NEW' ||
+      'PLACED' ||
+      'REQUESTED' ||
+      'PENDING' => Planext4uStatusTone.warning,
+      'CANCELLED' || 'REJECTED' || 'DECLINED' => Planext4uStatusTone.neutral,
+      _ => Planext4uStatusTone.info,
+    };
+    final showActions = item.allowedActions.isNotEmpty && canAct;
+    final awaitingDecision = showActions && tone == Planext4uStatusTone.warning;
+    return Card(
+      clipBehavior: Clip.antiAlias,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          InkWell(
+            onTap: () => _showWorkDetails(
+              item,
+              owner: widget.controller,
+              readOnly: !canAct,
             ),
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.stretch,
-              mainAxisSize: MainAxisSize.min,
+            child: Padding(
+              padding: const EdgeInsetsDirectional.fromSTEB(14, 13, 12, 13),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Planext4uIconTile(
+                    booking
+                        ? Icons.event_outlined
+                        : item.referenceType == 'FOOD'
+                        ? Icons.restaurant_menu_outlined
+                        : Icons.receipt_long_outlined,
+                    size: 37,
+                  ),
+                  const SizedBox(width: 10),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(title, style: theme.textTheme.titleMedium),
+                        const SizedBox(height: 3),
+                        Text(
+                          subtitle,
+                          style: theme.textTheme.bodySmall?.copyWith(
+                            color: colors.onSurfaceVariant,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  const SizedBox(width: 8),
+                  const ExcludeSemantics(child: Icon(Icons.chevron_right)),
+                ],
+              ),
+            ),
+          ),
+          DecoratedBox(
+            decoration: BoxDecoration(
+              color: awaitingDecision
+                  ? colors.primaryContainer.withValues(alpha: .48)
+                  : colors.surfaceContainerLow,
+              border: Border(top: BorderSide(color: colors.outlineVariant)),
+            ),
+            child: Padding(
+              padding: const EdgeInsetsDirectional.fromSTEB(14, 6, 8, 6),
+              child: Row(
+                children: [
+                  Expanded(
+                    child: Wrap(
+                      spacing: 10,
+                      runSpacing: 5,
+                      crossAxisAlignment: WrapCrossAlignment.center,
+                      children: [
+                        Planext4uStatusPill(
+                          label: _operationStatus(item.status),
+                          tone: tone,
+                        ),
+                        Text(
+                          item.total.display(),
+                          style: theme.textTheme.labelLarge?.copyWith(
+                            fontFeatures:
+                                Planext4uTextStyles.identifier.fontFeatures,
+                          ),
+                        ),
+                      ],
+                    ),
+                  ),
+                  if (showActions)
+                    PopupMenuButton<String>(
+                      tooltip: 'Order actions',
+                      enabled:
+                          !_queueActionBusy &&
+                          !widget.controller.queueCommandBusy,
+                      onSelected: (status) =>
+                          unawaited(_transitionQueue(item, status)),
+                      itemBuilder: (_) => [
+                        for (final action in item.allowedActions)
+                          PopupMenuItem(
+                            value: action,
+                            enabled:
+                                action != 'COMPLETE_WITH_EVIDENCE' ||
+                                widget.serviceEvidenceCapture != null,
+                            child: Text(_queueLabel(item, action)),
+                          ),
+                      ],
+                    ),
+                ],
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  bool _canShowCarrier(
+    VendorWorkItem item,
+    VendorOperationsController owner,
+    bool readOnly,
+  ) =>
+      !readOnly &&
+      identical(widget.controller, owner) &&
+      item.carrierShipping &&
+      item.referenceType == 'PRODUCT' &&
+      item.status == 'READY_FOR_HANDOVER' &&
+      owner.carrierHandoffAvailable;
+
+  Future<void> _showCarrierHandoff(
+    VendorWorkItem item,
+    VendorOperationsController owner,
+  ) async {
+    if (!mounted ||
+        _carrierDialog != null ||
+        !_canShowCarrier(item, owner, false)) {
+      return;
+    }
+    bool current() =>
+        mounted &&
+        identical(widget.controller, owner) &&
+        owner.carrierHandoffAvailable;
+    Future<T> scoped<T>(Future<T> Function() action) async {
+      if (!current()) throw StateError('Carrier handoff authority changed.');
+      final value = await action();
+      if (!current()) throw StateError('Carrier handoff authority changed.');
+      return value;
+    }
+
+    final navigator = Navigator.of(context, rootNavigator: true);
+    final route = DialogRoute<void>(
+      context: context,
+      themes: InheritedTheme.capture(from: context, to: navigator.context),
+      builder: (_) => VendorCarrierHandoffDialog(
+        load: () => scoped(() => owner.carrierHandoff(item)),
+        confirm: (handoff) =>
+            scoped(() => owner.confirmCarrierHandoff(item, handoff)),
+      ),
+    );
+    _carrierDialog = route;
+    try {
+      await navigator.push(route);
+    } finally {
+      if (identical(_carrierDialog, route)) _carrierDialog = null;
+    }
+  }
+
+  void _dismissCarrierHandoff() {
+    final route = _carrierDialog;
+    if (route == null) return;
+    _carrierDialog = null;
+    // Owner replacement can occur during a build. Remove the exact dialog
+    // after that frame so an unrelated route is never popped.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (route.isActive) route.navigator?.removeRoute(route);
+    });
+  }
+
+  Future<void> _showWorkDetails(
+    VendorWorkItem item, {
+    required VendorOperationsController owner,
+    bool readOnly = false,
+  }) => showModalBottomSheet<void>(
+    context: context,
+    isScrollControlled: true,
+    showDragHandle: true,
+    builder: (sheetContext) => SafeArea(
+      child: SingleChildScrollView(
+        padding: const EdgeInsets.fromLTRB(
+          Planext4uSpacing.x4,
+          0,
+          Planext4uSpacing.x4,
+          Planext4uSpacing.x4,
+        ),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Planext4uSummaryHeader(
+              title: item.title.isEmpty
+                  ? _operationStatus(item.referenceType)
+                  : item.title,
+              icon: _isBooking(item)
+                  ? Icons.event_outlined
+                  : Icons.receipt_long_outlined,
+              label: _operationStatus(item.status),
+              description: item.total.display(),
+            ),
+            const SizedBox(height: Planext4uSpacing.x4),
+            Planext4uDetailGroup(
+              title: _isBooking(item) ? 'Booking details' : 'Order details',
               children: [
-                Text(
-                  '${item.referenceType.replaceAll('_', ' ')} details',
-                  style: Theme.of(sheetContext).textTheme.headlineSmall,
-                ),
-                const SizedBox(height: Planext4uSpacing.x3),
-                _detailRow('Status', item.status.replaceAll('_', ' ')),
                 _detailRow(
                   'Reference',
                   item.referenceId.isEmpty ? item.id : item.referenceId,
                 ),
-                _detailRow('Customer', item.customerLabel),
-                _detailRow('Server total', item.total.display()),
-                if (item.updatedAt != null)
-                  _detailRow('Last updated', _displayMoment(item.updatedAt!)),
-                const SizedBox(height: Planext4uSpacing.x3),
-                if (item.allowedActions.isEmpty)
-                  const Text('No further actions are available for this work.')
-                else ...[
-                  Text(
-                    'Available actions',
-                    style: Theme.of(sheetContext).textTheme.titleMedium,
+                if (item.customerLabel.isNotEmpty)
+                  _detailRow('Customer', item.customerLabel),
+                if (item.shipmentId.isNotEmpty)
+                  _detailRow('Shipment', item.shipmentId),
+                if (item.startsAt case final scheduled?)
+                  _detailRow('Scheduled time', _displayMoment(scheduled)),
+                if (item.serviceAddress case final address?)
+                  _detailRow(
+                    'Service address',
+                    address.displayLines.join('\n'),
                   ),
-                  const SizedBox(height: Planext4uSpacing.x2),
-                  Wrap(
-                    spacing: Planext4uSpacing.x2,
-                    runSpacing: Planext4uSpacing.x2,
-                    children: [
-                      for (final action in item.allowedActions)
-                        FilledButton(
-                          onPressed: () {
-                            Navigator.of(sheetContext).pop();
-                            unawaited(
-                              widget.controller.transitionWork(item, action),
-                            );
-                          },
-                          child: Text(action.replaceAll('_', ' ')),
-                        ),
-                    ],
+                if (item.refundState.isNotEmpty)
+                  _detailRow(
+                    'Refund status',
+                    _operationStatus(item.refundState),
                   ),
-                ],
+                if (item.updatedAt case final updated?)
+                  _detailRow('Last updated', _displayMoment(updated)),
               ],
             ),
-          ),
+            const SizedBox(height: Planext4uSpacing.x4),
+            if (item.referenceType == 'SERVICE' &&
+                const {
+                  'ACCEPTED',
+                  'PROVIDER_EN_ROUTE',
+                  'ARRIVED',
+                  'START_OTP_REQUIRED',
+                  'IN_PROGRESS',
+                  'COMPLETION_EVIDENCE_REQUIRED',
+                }.contains(item.status) &&
+                item.serviceAddress == null)
+              const Text(
+                'The service destination is unavailable. Contact support before travelling.',
+              ),
+            if (item.lines.isNotEmpty) ...[
+              Planext4uDetailGroup(
+                title: 'Items',
+                children: [
+                  for (final line in item.lines)
+                    Padding(
+                      padding: const EdgeInsets.symmetric(
+                        vertical: Planext4uSpacing.x3,
+                      ),
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            '${line.quantity} × ${line.name}',
+                            style: Theme.of(sheetContext).textTheme.titleSmall,
+                          ),
+                          if (line.variant.isNotEmpty) Text(line.variant),
+                          if (line.options.isNotEmpty)
+                            Text(line.options.join(', ')),
+                          if (line.note.isNotEmpty)
+                            Text('Preparation note: ${line.note}'),
+                        ],
+                      ),
+                    ),
+                ],
+              ),
+              const SizedBox(height: Planext4uSpacing.x4),
+            ],
+            if (item.shipmentId.isNotEmpty && owner.shipmentChatAvailable)
+              OutlinedButton.icon(
+                icon: const Icon(Icons.chat_bubble_outline),
+                label: Text(
+                  Planext4uLocalizations.of(
+                    sheetContext,
+                  ).shipmentChat(ShipmentChatText.entry),
+                ),
+                onPressed: () {
+                  if (!mounted || !identical(widget.controller, owner)) return;
+                  Navigator.of(sheetContext).pop();
+                  unawaited(
+                    Navigator.of(context).push<void>(
+                      MaterialPageRoute(
+                        builder: (_) => ShipmentConversationScreen(
+                          orderId: item.id,
+                          shipmentId: item.shipmentId,
+                          scope: owner,
+                          isScopeActive: () =>
+                              mounted &&
+                              identical(widget.controller, owner) &&
+                              owner.shipmentChatAvailable,
+                          load: () => owner.shipmentConversation(item),
+                          send: (conversationId, body, key) =>
+                              owner.sendShipmentMessage(
+                                conversationId,
+                                body,
+                                idempotencyKey: key,
+                              ),
+                        ),
+                      ),
+                    ),
+                  );
+                },
+              ),
+            const SizedBox(height: Planext4uSpacing.x3),
+            if (item.allowedActions.contains('COMPLETE_WITH_EVIDENCE') &&
+                widget.serviceEvidenceCapture == null)
+              const Text(
+                'Completion photos are unavailable right now. Try again later or contact support.',
+              ),
+            if (_canShowCarrier(item, owner, readOnly))
+              OutlinedButton.icon(
+                icon: const Icon(Icons.local_shipping_outlined),
+                label: Text(
+                  Planext4uLocalizations.of(
+                    sheetContext,
+                  ).vendorCarrier(VendorCarrierText.title),
+                ),
+                onPressed:
+                    _queueActionBusy || widget.controller.queueCommandBusy
+                    ? null
+                    : () {
+                        Navigator.of(sheetContext).pop();
+                        unawaited(_showCarrierHandoff(item, owner));
+                      },
+              ),
+            if (readOnly ||
+                (item.allowedActions.isEmpty &&
+                    !_canShowCarrier(item, owner, readOnly)))
+              const Text('No further actions are available for this work.')
+            else if (item.allowedActions.isNotEmpty) ...[
+              Text(
+                'Available actions',
+                style: Theme.of(sheetContext).textTheme.titleMedium,
+              ),
+              const SizedBox(height: Planext4uSpacing.x2),
+              Wrap(
+                spacing: Planext4uSpacing.x2,
+                runSpacing: Planext4uSpacing.x2,
+                children: [
+                  for (final action in item.allowedActions)
+                    _workDetailAction(sheetContext, item, action),
+                ],
+              ),
+            ],
+          ],
         ),
+      ),
+    ),
+  );
+
+  Widget _workDetailAction(
+    BuildContext sheetContext,
+    VendorWorkItem item,
+    String action,
+  ) {
+    final available =
+        !_queueActionBusy &&
+        !widget.controller.queueCommandBusy &&
+        (action != 'COMPLETE_WITH_EVIDENCE' ||
+            widget.serviceEvidenceCapture != null);
+    void submit() {
+      Navigator.of(sheetContext).pop();
+      unawaited(_transitionQueue(item, action));
+    }
+
+    final label = Text(_queueLabel(item, action));
+    if (const {'REJECTED', 'DECLINED', 'CANCELLED'}.contains(action)) {
+      final error = Theme.of(sheetContext).colorScheme.error;
+      return OutlinedButton(
+        style: OutlinedButton.styleFrom(foregroundColor: error),
+        onPressed: available ? submit : null,
+        child: label,
       );
+    }
+    return FilledButton(onPressed: available ? submit : null, child: label);
+  }
+
+  String _queueLabel(VendorWorkItem item, String action) =>
+      !item.isAuthoritativeQueueItem
+      ? action.replaceAll('_', ' ')
+      : switch (action) {
+          'ACCEPTED' => 'Accept',
+          'REJECTED' => 'Reject',
+          'DECLINED' => 'Decline',
+          'PACKING' => 'Start packing',
+          'READY_FOR_HANDOVER' => 'Ready for rider',
+          'PREPARING' => 'Start preparing',
+          'READY' => 'Ready for pickup',
+          'PROVIDER_EN_ROUTE' => 'On the way',
+          'ARRIVED' => 'Arrived',
+          'START_OTP_REQUIRED' => 'Request start OTP',
+          'START' => 'Start with OTP',
+          'COMPLETION_EVIDENCE_REQUIRED' => 'Prepare completion evidence',
+          'COMPLETE_WITH_EVIDENCE' => 'Upload completion photo',
+          _ => action.replaceAll('_', ' '),
+        };
+
+  Future<void> _transitionQueue(VendorWorkItem item, String status) async {
+    if (_queueActionBusy || widget.controller.queueCommandBusy) return;
+    setState(() => _queueActionBusy = true);
+    try {
+      var reason = '', otp = '', photo = '';
+      if (item.isAuthoritativeQueueItem &&
+          const {'REJECTED', 'DECLINED'}.contains(status)) {
+        final value = await _queueInput(
+          title:
+              'Reason for ${status == 'DECLINED' ? 'declining' : 'rejecting'}',
+          label: 'Reason',
+          isOtp: false,
+          minimumReasonLength: item.referenceType == 'FOOD' ? 8 : 3,
+        );
+        if (value == null || !mounted) return;
+        reason = value;
+      }
+      if (item.isAuthoritativeQueueItem && status == 'START') {
+        final value = await _queueInput(
+          title: 'Start service',
+          label: 'Customer start OTP',
+          isOtp: true,
+        );
+        if (value == null || !mounted) return;
+        otp = value;
+      }
+      if (item.isAuthoritativeQueueItem && status == 'COMPLETE_WITH_EVIDENCE') {
+        final capture = widget.serviceEvidenceCapture;
+        if (capture == null) {
+          throw StateError('Service evidence capture is unavailable.');
+        }
+        final key = '${item.id}:${item.revision}';
+        photo = _serviceEvidence[key] ?? '';
+        if (photo.isEmpty) {
+          final captured = await capture(item);
+          if (captured == null || !mounted) return;
+          if (!RegExp(r'^[a-fA-F0-9-]{36}$').hasMatch(captured)) {
+            throw const FormatException('The completion evidence is invalid.');
+          }
+          photo = captured;
+          _serviceEvidence[key] = photo;
+        }
+      }
+      await widget.controller.transitionWork(
+        item,
+        status,
+        reason: reason,
+        otp: otp,
+        photoAssetId: photo,
+      );
+      if (widget.controller.state.status == OperationsStatus.ready) {
+        _serviceEvidence.remove('${item.id}:${item.revision}');
+      }
+    } catch (_) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text(
+              'The queue action could not be completed. Refresh and retry.',
+            ),
+          ),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _queueActionBusy = false);
+    }
+  }
+
+  Future<String?> _queueInput({
+    required String title,
+    required String label,
+    required bool isOtp,
+    int minimumReasonLength = 3,
+  }) => showDialog<String>(
+    context: context,
+    builder: (_) => _VendorQueueInputDialog(
+      title: title,
+      label: label,
+      isOtp: isOtp,
+      minimumReasonLength: minimumReasonLength,
+    ),
+  );
 
   Widget _detailRow(String label, String value) => Padding(
-    padding: const EdgeInsets.only(bottom: Planext4uSpacing.x2),
-    child: Row(
+    padding: const EdgeInsets.symmetric(vertical: Planext4uSpacing.x3),
+    child: Column(
       crossAxisAlignment: CrossAxisAlignment.start,
       children: [
-        SizedBox(
-          width: 112,
-          child: Text(label, style: Theme.of(context).textTheme.labelLarge),
-        ),
-        Expanded(child: SelectableText(value)),
+        Text(label, style: Theme.of(context).textTheme.labelLarge),
+        const SizedBox(height: Planext4uSpacing.x1),
+        SelectableText(value),
       ],
     ),
   );
@@ -456,7 +1268,7 @@ class _VendorOperationsViewState extends State<VendorOperationsView> {
         Planext4uSectionCard(
           title: 'Catalog editor',
           subtitle:
-              'Save locally, then sync against the latest server revision.',
+              'Save a draft, then publish your changes when you’re ready.',
           trailing: _draftPill(state.catalogDraftStatus),
           child: Column(
             crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -474,25 +1286,41 @@ class _VendorOperationsViewState extends State<VendorOperationsView> {
                 },
               ),
               const SizedBox(height: Planext4uSpacing.x3),
-              Planext4uTextField(label: 'Name', controller: _catalogName),
+              Planext4uTextField(
+                key: const ValueKey('vendor-catalog-name'),
+                label: 'Name',
+                hint: 'Product or service name',
+                controller: _catalogName,
+              ),
               const SizedBox(height: Planext4uSpacing.x3),
               TextField(
+                key: const ValueKey('vendor-catalog-description'),
                 controller: _catalogDescription,
                 maxLines: 3,
-                decoration: const InputDecoration(labelText: 'Description'),
+                decoration: const InputDecoration(
+                  labelText: 'Description',
+                  hintText: 'Describe what your customer will receive',
+                ),
               ),
               const SizedBox(height: Planext4uSpacing.x3),
               Planext4uTextField(
+                key: const ValueKey('vendor-catalog-sku'),
                 label: 'SKU',
+                hint: 'Your unique item code',
                 helper: 'Letters, numbers, dot, underscore, colon or dash.',
                 controller: _catalogSku,
               ),
               const SizedBox(height: Planext4uSpacing.x3),
               Planext4uTextField(
-                label: 'Price in paise',
-                helper: 'The server remains authoritative for final pricing.',
+                key: const ValueKey('vendor-catalog-price'),
+                label:
+                    'Price (${_loadedCatalogDraft?.currency ?? widget.controller.catalogCurrency})',
+                hint: '0.00',
+                helper: 'Enter the full price with up to two decimal places.',
                 controller: _catalogAmount,
-                keyboardType: TextInputType.number,
+                keyboardType: const TextInputType.numberWithOptions(
+                  decimal: true,
+                ),
               ),
               const SizedBox(height: Planext4uSpacing.x3),
               Wrap(
@@ -533,7 +1361,7 @@ class _VendorOperationsViewState extends State<VendorOperationsView> {
                     title: Text(item.name),
                     subtitle: Text(
                       '${item.kind} • ${item.approvalStatus} • ${item.price.display()}\n'
-                      'SKU ${item.sku} • Stock ${item.stock} • revision ${item.revision}',
+                      'SKU ${item.sku} · Stock ${item.stock}',
                     ),
                     isThreeLine: true,
                     trailing: Icon(
@@ -598,14 +1426,15 @@ class _VendorOperationsViewState extends State<VendorOperationsView> {
   }
 
   void _saveCatalogDraft() {
-    final amount = int.tryParse(_catalogAmount.text.trim());
     try {
+      final amount = VendorMoneyInput.parse(_catalogAmount.text);
       widget.controller.saveCatalogDraft(
         kind: _catalogKind,
         name: _catalogName.text,
         description: _catalogDescription.text,
         sku: _catalogSku.text,
-        amountMinor: amount ?? 0,
+        amountMinor: amount,
+        currency: _loadedCatalogDraft?.currency,
       );
     } on FormatException {
       ScaffoldMessenger.of(context).showSnackBar(
@@ -622,7 +1451,7 @@ class _VendorOperationsViewState extends State<VendorOperationsView> {
     var name = item.name;
     var description = item.description;
     var sku = item.sku;
-    var amount = '${item.price.amountMinor}';
+    var amount = VendorMoneyInput.format(item.price.amountMinor);
     var kind = item.kind;
     var submitting = false;
     await showDialog<void>(
@@ -667,11 +1496,16 @@ class _VendorOperationsViewState extends State<VendorOperationsView> {
                   decoration: const InputDecoration(labelText: 'SKU'),
                 ),
                 TextFormField(
+                  key: const ValueKey('vendor-catalog-edit-price'),
                   initialValue: amount,
                   onChanged: (value) => amount = value,
-                  keyboardType: TextInputType.number,
-                  decoration: const InputDecoration(
-                    labelText: 'Price in paise',
+                  keyboardType: const TextInputType.numberWithOptions(
+                    decimal: true,
+                  ),
+                  decoration: InputDecoration(
+                    labelText: 'Price (${item.price.currency})',
+                    hintText: '0.00',
+                    helperText: 'Use up to two decimal places.',
                   ),
                 ),
               ],
@@ -697,7 +1531,10 @@ class _VendorOperationsViewState extends State<VendorOperationsView> {
                           name: name,
                           description: description,
                           sku: sku,
-                          amountMinor: int.tryParse(amount.trim()) ?? -1,
+                          amountMinor: VendorMoneyInput.parse(
+                            amount,
+                            allowZero: true,
+                          ),
                           currency: item.price.currency,
                         );
                         if (dialogContext.mounted) {
@@ -903,45 +1740,140 @@ class _VendorOperationsViewState extends State<VendorOperationsView> {
   }
 
   Widget _promotions(VendorOperationsState state) {
+    final l10n = Planext4uLocalizations.of(context);
+    final t = l10n.vendorPromotion;
     if (state.application?.verified != true) {
-      return const Planext4uStatePanel(
+      return Planext4uStatePanel(
         state: Planext4uViewState.permissionDenied,
-        title: 'Promotions locked',
-        message: 'Admin approval is required before proposing campaigns.',
+        title: t(VendorPromotionText.locked),
+        message: t(VendorPromotionText.approvalRequired),
       );
     }
-    return Planext4uSectionCard(
-      title: 'Promotion editor',
-      subtitle: 'Budget, eligibility and publication remain server-reviewed.',
-      trailing: _draftPill(state.promotionDraftStatus),
+    final draftStatus = state.promotionReceipt == null
+        ? _draftPill(
+            state.promotionDraftStatus,
+            labelOverride: switch (state.promotionDraftStatus) {
+              VendorDraftSyncStatus.none => t(VendorPromotionText.noDraft),
+              VendorDraftSyncStatus.draft => l10n.draftSaved,
+              VendorDraftSyncStatus.syncing => t(VendorPromotionText.syncing),
+              VendorDraftSyncStatus.synced => t(VendorPromotionText.synced),
+              VendorDraftSyncStatus.offline => t(
+                VendorPromotionText.savedOffline,
+              ),
+              VendorDraftSyncStatus.conflict => t(VendorPromotionText.conflict),
+              VendorDraftSyncStatus.failure => t(
+                VendorPromotionText.needsAttention,
+              ),
+            },
+          )
+        : Chip(
+            label: Text(
+              l10n.vendorPromotionStatus(state.promotionReceipt!.status),
+            ),
+          );
+    final stackStatus =
+        MediaQuery.sizeOf(context).width < 400 ||
+        MediaQuery.textScalerOf(context).scale(1) >= 1.8;
+    final editor = Planext4uSectionCard(
+      title: t(VendorPromotionText.editorTitle),
+      subtitle: t(VendorPromotionText.editorHelp),
+      trailing: stackStatus ? null : draftStatus,
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
+          if (stackStatus) ...[
+            Align(
+              alignment: AlignmentDirectional.centerStart,
+              child: draftStatus,
+            ),
+            const SizedBox(height: Planext4uSpacing.x3),
+          ],
+          if (state.promotionReceipt case final receipt?) ...[
+            Text(
+              receipt.status == 'DRAFT'
+                  ? l10n.draftSaved
+                  : l10n.vendorPromotionStatus(receipt.status),
+              key: const ValueKey('vendor-promotion-saved-status'),
+            ),
+            Text(l10n.draftReference),
+            SelectableText(
+              receipt.id,
+              key: const ValueKey('vendor-promotion-saved-reference'),
+            ),
+            const SizedBox(height: Planext4uSpacing.x3),
+          ],
           Planext4uTextField(
-            label: 'Campaign title',
+            key: const ValueKey('vendor-promotion-title'),
+            label: t(VendorPromotionText.campaignTitle),
+            hint: t(VendorPromotionText.campaignHint),
             controller: _promotionTitle,
+            enabled: widget.controller.canPreparePromotion,
           ),
           const SizedBox(height: Planext4uSpacing.x3),
           Planext4uTextField(
-            label: 'Budget in paise',
+            key: const ValueKey('vendor-promotion-budget'),
+            label:
+                '${l10n.proposedBudget} (${_loadedPromotionDraft?.currency ?? widget.controller.catalogCurrency})',
+            hint: '0.00',
             controller: _promotionBudget,
-            keyboardType: TextInputType.number,
+            enabled: widget.controller.canPreparePromotion,
+            keyboardType: const TextInputType.numberWithOptions(decimal: true),
+          ),
+          Padding(
+            padding: const EdgeInsetsDirectional.only(
+              start: Planext4uSpacing.x4,
+              top: Planext4uSpacing.x2,
+              end: Planext4uSpacing.x4,
+            ),
+            child: Text(
+              t(VendorPromotionText.budgetHelp),
+              style: Theme.of(context).textTheme.bodySmall,
+            ),
           ),
           const SizedBox(height: Planext4uSpacing.x3),
           Planext4uTextField(
-            label: 'Duration in days',
+            label: t(VendorPromotionText.duration),
             controller: _promotionDays,
+            enabled: widget.controller.canPreparePromotion,
             keyboardType: TextInputType.number,
           ),
           const SizedBox(height: Planext4uSpacing.x3),
+          if (state.promotionDraft case final draft?) ...[
+            Text(
+              t(
+                VendorPromotionText.prepared,
+                values: {
+                  'title': draft.title,
+                  'amount':
+                      '${draft.currency} ${VendorMoneyInput.format(draft.budgetMinor)}',
+                  'days': MaterialLocalizations.of(
+                    context,
+                  ).formatDecimal(draft.durationDays),
+                },
+              ),
+            ),
+            const SizedBox(height: Planext4uSpacing.x2),
+          ],
+          if (_promotionInvalid) ...[
+            Semantics(
+              liveRegion: true,
+              child: Text(
+                t(VendorPromotionText.invalidDraft),
+                style: TextStyle(color: Theme.of(context).colorScheme.error),
+              ),
+            ),
+            const SizedBox(height: Planext4uSpacing.x3),
+          ],
           Wrap(
             spacing: Planext4uSpacing.x2,
             runSpacing: Planext4uSpacing.x2,
             children: [
               OutlinedButton.icon(
-                onPressed: _savePromotionDraft,
+                onPressed: widget.controller.canPreparePromotion
+                    ? _savePromotionDraft
+                    : null,
                 icon: const Icon(Icons.save_outlined),
-                label: const Text('Save draft'),
+                label: Text(l10n.prepareDraft),
               ),
               FilledButton.icon(
                 key: const ValueKey('vendor-publish-promotion'),
@@ -952,34 +1884,46 @@ class _VendorOperationsViewState extends State<VendorOperationsView> {
                     ? null
                     : widget.controller.publishPromotionDraft,
                 icon: const Icon(Icons.cloud_upload_outlined),
-                label: const Text('Submit for review'),
+                label: Text(
+                  widget.controller.promotionSaveOutcomeUnknown
+                      ? t(VendorPromotionText.retryDraft)
+                      : l10n.saveDraftToAccount,
+                ),
               ),
             ],
           ),
         ],
       ),
     );
+    final review = widget.controller.promotionReview;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.stretch,
+      children: [
+        editor,
+        if (review != null) ...[
+          const SizedBox(height: Planext4uSpacing.x4),
+          VendorPromotionReviewPanel(controller: review),
+        ],
+      ],
+    );
   }
 
   void _savePromotionDraft() {
-    final budget = int.tryParse(_promotionBudget.text.trim());
     final days = int.tryParse(_promotionDays.text.trim());
     try {
       widget.controller.savePromotionDraft(
         title: _promotionTitle.text,
-        budgetMinor: budget ?? 0,
+        budgetMinor: VendorMoneyInput.parse(_promotionBudget.text),
+        currency: _loadedPromotionDraft?.currency,
         durationDays: days ?? 0,
       );
+      if (_promotionInvalid) setState(() => _promotionInvalid = false);
     } on FormatException {
-      ScaffoldMessenger.of(context).showSnackBar(
-        const SnackBar(
-          content: Text('Enter a valid title, budget and 1–90 day duration.'),
-        ),
-      );
+      setState(() => _promotionInvalid = true);
     }
   }
 
-  Widget _draftPill(VendorDraftSyncStatus status) {
+  Widget _draftPill(VendorDraftSyncStatus status, {String? labelOverride}) {
     final (label, tone) = switch (status) {
       VendorDraftSyncStatus.none => ('No draft', Planext4uStatusTone.neutral),
       VendorDraftSyncStatus.draft => (
@@ -1001,7 +1945,7 @@ class _VendorOperationsViewState extends State<VendorOperationsView> {
         Planext4uStatusTone.danger,
       ),
     };
-    return Planext4uStatusPill(label: label, tone: tone);
+    return Planext4uStatusPill(label: labelOverride ?? label, tone: tone);
   }
 
   Widget _earnings(VendorOperationsState state) => _SettlementView(
@@ -1012,14 +1956,47 @@ class _VendorOperationsViewState extends State<VendorOperationsView> {
 
   Widget _profile(VendorOperationsState state) {
     final application = state.application;
+    final replacement = widget.controller.bankReplacement;
+    final bankVerification = widget.bankVerificationController;
     if (application == null) {
-      return _VendorRegistrationCard(controller: widget.controller);
+      return Column(
+        children: [
+          const FranchiseBankEntry(),
+          _VendorRegistrationCard(controller: widget.controller),
+        ],
+      );
     }
+    if (_editingVendorIdentity) {
+      return _VendorRegistrationCard(
+        controller: widget.controller,
+        profile: application,
+        onSaved: () async {
+          final provider = widget.onboardingProvider;
+          if (provider is OnboardingDocumentReset) {
+            await (provider as OnboardingDocumentReset).resetDocuments();
+          }
+          if (mounted) {
+            setState(() {
+              _editingVendorIdentity = false;
+              _rejectedDocumentReset = null;
+            });
+          }
+        },
+        onCancel: () => setState(() => _editingVendorIdentity = false),
+      );
+    }
+    final reviewing = !application.verified;
+    final documentsSaved = application.documents.isNotEmpty;
+    final visitSaved =
+        application.fieldVisit != null ||
+        application.status.contains('FIELD_VISIT');
+    final zonesSaved = application.zoneCount > 0;
+    final bankSaved = application.bankStatus != 'NOT_CONFIGURED';
     final completedSteps = [
-      application.documents.isNotEmpty,
-      application.status.contains('FIELD_VISIT') || application.verified,
-      application.zoneCount > 0,
-      application.bankStatus != 'NOT_CONFIGURED',
+      documentsSaved,
+      visitSaved,
+      zonesSaved,
+      bankSaved,
     ].where((value) => value).length;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
@@ -1029,15 +2006,18 @@ class _VendorOperationsViewState extends State<VendorOperationsView> {
           application.status,
           application.verified,
         ),
-        const SizedBox(height: Planext4uSpacing.x4),
-        Semantics(
-          label: '$completedSteps of 4 onboarding steps saved',
-          child: LinearProgressIndicator(value: completedSteps / 4),
-        ),
-        const SizedBox(height: Planext4uSpacing.x2),
-        Text(
-          '$completedSteps of 4 revisioned steps saved. You can resume after sign-in.',
-        ),
+        if (reviewing) ...[
+          const SizedBox(height: Planext4uSpacing.x4),
+          Semantics(
+            label: '$completedSteps of 4 onboarding steps saved',
+            child: LinearProgressIndicator(value: completedSteps / 4),
+          ),
+          const SizedBox(height: Planext4uSpacing.x2),
+          Text(
+            '$completedSteps of 4 steps saved. You can resume after sign-in.',
+            style: Theme.of(context).textTheme.bodySmall,
+          ),
+        ],
         if (_onboardingBusy) ...[
           const SizedBox(height: Planext4uSpacing.x3),
           const LinearProgressIndicator(
@@ -1059,7 +2039,7 @@ class _VendorOperationsViewState extends State<VendorOperationsView> {
         const SizedBox(height: Planext4uSpacing.x4),
         Planext4uSectionCard(
           title: 'Business identity',
-          subtitle: 'Read-only details from the revisioned application.',
+          subtitle: 'Business and legal contact details.',
           child: Column(
             children: [
               ListTile(
@@ -1082,6 +2062,14 @@ class _VendorOperationsViewState extends State<VendorOperationsView> {
                       : application.contactName,
                 ),
               ),
+              if (!application.verified)
+                TextButton(
+                  key: const ValueKey('vendor-correct-identity'),
+                  onPressed: _onboardingBusy
+                      ? null
+                      : () => setState(() => _editingVendorIdentity = true),
+                  child: const Text('Correct business identity'),
+                ),
               if (application.updatedAt != null)
                 ListTile(
                   contentPadding: EdgeInsets.zero,
@@ -1093,22 +2081,27 @@ class _VendorOperationsViewState extends State<VendorOperationsView> {
           ),
         ),
         const SizedBox(height: Planext4uSpacing.x3),
-        _step(
-          '1. Private documents and OCR review',
-          application.documents.isEmpty
-              ? widget.onboardingProvider == null
-                    ? 'Private document provider is not configured.'
-                    : 'Ready for secure document collection.'
-              : '${application.documents.length} uploaded',
-          completed: application.documents.isNotEmpty,
-          action:
-              application.allowedActions.contains('SUBMIT_DOCUMENTS') &&
-                  widget.onboardingProvider != null &&
-                  !_onboardingBusy
-              ? _collectVendorDocuments
-              : null,
-          actionLabel: application.documents.isEmpty ? 'Verify' : 'Resubmit',
-        ),
+        if (reviewing ||
+            documentsSaved ||
+            application.allowedActions.contains('SUBMIT_DOCUMENTS'))
+          _step(
+            reviewing
+                ? '1. Private documents and OCR review'
+                : 'Private documents and OCR review',
+            application.documents.isEmpty
+                ? widget.onboardingProvider == null
+                      ? 'Document upload is unavailable right now. Contact support for help completing your application.'
+                      : 'Ready for secure document collection.'
+                : '${application.documents.length} uploaded',
+            completed: application.documents.isNotEmpty,
+            action:
+                application.allowedActions.contains('SUBMIT_DOCUMENTS') &&
+                    widget.onboardingProvider != null &&
+                    !_onboardingBusy
+                ? _collectVendorDocuments
+                : null,
+            actionLabel: application.documents.isEmpty ? 'Verify' : 'Resubmit',
+          ),
         if (application.allowedActions.contains('SUBMIT_DOCUMENTS') &&
             widget.onboardingProvider == null)
           const _OnboardingProviderUnavailable(
@@ -1129,37 +2122,43 @@ class _VendorOperationsViewState extends State<VendorOperationsView> {
                 ),
               ),
             ),
-        _step(
-          '2. Field visit',
-          application.fieldVisit != null
-              ? 'Scheduled ${_displayMoment(application.fieldVisit!.scheduledAt)}'
-              : application.status.contains('FIELD_VISIT')
-              ? application.status.replaceAll('_', ' ')
-              : 'Scheduled only when policy requires it',
-          completed:
-              application.fieldVisit?.checkedInAt != null ||
-              application.status.contains('FIELD_VISIT_PASSED') ||
-              application.verified,
-          action: application.allowedActions.contains('SCHEDULE_FIELD_VISIT')
-              ? _scheduleVendorFieldVisit
-              : null,
-          actionLabel: application.fieldVisit == null
-              ? 'Schedule'
-              : 'Reschedule',
-        ),
-        _step(
-          '3. Service zones',
-          application.zoneCount == 0
-              ? 'Add an operating area covered by the current zone policy.'
-              : '${application.zoneCount} configured',
-          completed: application.zoneCount > 0,
-          action:
-              application.allowedActions.contains('SET_ZONES') &&
-                  !_onboardingBusy
-              ? _configureVendorZones
-              : null,
-          actionLabel: application.zoneCount == 0 ? 'Add zone' : 'Update',
-        ),
+        if (reviewing ||
+            visitSaved ||
+            application.allowedActions.contains('SCHEDULE_FIELD_VISIT'))
+          _step(
+            reviewing ? '2. Field visit' : 'Field visit',
+            application.fieldVisit != null
+                ? 'Scheduled ${_displayMoment(application.fieldVisit!.scheduledAt)}'
+                : application.status.contains('FIELD_VISIT')
+                ? application.status.replaceAll('_', ' ')
+                : 'Scheduled only when policy requires it',
+            completed:
+                application.fieldVisit?.checkedInAt != null ||
+                application.status.contains('FIELD_VISIT_PASSED') ||
+                application.verified,
+            action: application.allowedActions.contains('SCHEDULE_FIELD_VISIT')
+                ? _scheduleVendorFieldVisit
+                : null,
+            actionLabel: application.fieldVisit == null
+                ? 'Schedule'
+                : 'Reschedule',
+          ),
+        if (reviewing ||
+            zonesSaved ||
+            application.allowedActions.contains('SET_ZONES'))
+          _step(
+            reviewing ? '3. Service zones' : 'Service zones',
+            application.zoneCount == 0
+                ? 'Add an operating area covered by the current zone policy.'
+                : '${application.zoneCount} configured',
+            completed: application.zoneCount > 0,
+            action:
+                application.allowedActions.contains('SET_ZONES') &&
+                    !_onboardingBusy
+                ? _configureVendorZones
+                : null,
+            actionLabel: application.zoneCount == 0 ? 'Add zone' : 'Update',
+          ),
         if (application.serviceZones.isNotEmpty)
           for (final zone in application.serviceZones)
             Card(
@@ -1173,28 +2172,31 @@ class _VendorOperationsViewState extends State<VendorOperationsView> {
                 isThreeLine: true,
               ),
             ),
-        _step(
-          '4. Tokenized bank account',
-          application.bankStatus == 'NOT_CONFIGURED' &&
-                  widget.onboardingProvider == null
-              ? 'Bank-tokenization provider is not configured.'
-              : application.bankStatus.replaceAll('_', ' '),
-          completed: application.bankStatus != 'NOT_CONFIGURED',
-          action:
-              application.allowedActions.contains('SUBMIT_BANK') &&
-                  widget.onboardingProvider != null &&
-                  !_onboardingBusy
-              ? _tokenizeVendorBank
-              : null,
-          actionLabel: application.bankStatus == 'NOT_CONFIGURED'
-              ? 'Add bank'
-              : 'Resubmit',
-        ),
+        if (reviewing ||
+            bankSaved ||
+            application.allowedActions.contains('SUBMIT_BANK'))
+          _step(
+            reviewing ? '4. Bank verification' : 'Bank verification',
+            application.bankStatus == 'NOT_CONFIGURED' &&
+                    !_bankProviderAvailable(widget.onboardingProvider)
+                ? 'Bank verification is unavailable right now. Try again later or contact support.'
+                : application.bankStatus.replaceAll('_', ' '),
+            completed: application.bankStatus != 'NOT_CONFIGURED',
+            action:
+                application.allowedActions.contains('SUBMIT_BANK') &&
+                    _bankProviderAvailable(widget.onboardingProvider) &&
+                    !_onboardingBusy
+                ? _tokenizeVendorBank
+                : null,
+            actionLabel: application.bankStatus == 'NOT_CONFIGURED'
+                ? 'Add bank'
+                : 'Resubmit',
+          ),
         if (application.allowedActions.contains('SUBMIT_BANK') &&
-            widget.onboardingProvider == null)
+            !_bankProviderAvailable(widget.onboardingProvider))
           const _OnboardingProviderUnavailable(
             key: ValueKey('vendor-bank-provider-unavailable'),
-            capability: 'Bank account tokenization',
+            capability: 'Bank verification',
           ),
         if (application.bank != null)
           Card(
@@ -1208,11 +2210,22 @@ class _VendorOperationsViewState extends State<VendorOperationsView> {
               isThreeLine: true,
             ),
           ),
+        if (application.verified &&
+            replacement != null &&
+            bankVerification != null)
+          VendorBankReplacementPanel(
+            key: ObjectKey(replacement),
+            controller: replacement,
+            bankVerification: bankVerification,
+            applicationRevision: application.revision,
+            holderName: application.contactName,
+            reloadApplication: widget.controller.loadAll,
+          ),
         if (application.timeline.isNotEmpty) ...[
           const SizedBox(height: Planext4uSpacing.x3),
           Planext4uSectionCard(
             title: 'Application timeline',
-            subtitle: 'Latest server-recorded review events.',
+            subtitle: 'Latest application updates.',
             child: Column(
               children: [
                 for (final event in application.timeline.reversed.take(6))
@@ -1231,6 +2244,8 @@ class _VendorOperationsViewState extends State<VendorOperationsView> {
             ),
           ),
         ],
+        const SizedBox(height: Planext4uSpacing.x3),
+        const FranchiseBankEntry(),
         if (widget.identityProfileController != null)
           ListTile(
             key: const ValueKey('vendor-edit-identity-profile'),
@@ -1279,17 +2294,6 @@ class _VendorOperationsViewState extends State<VendorOperationsView> {
               widget.appearancePreferencesController!,
             ),
           ),
-        if (widget.accountPrivacyController != null)
-          ListTile(
-            key: const ValueKey('vendor-account-privacy'),
-            leading: const Icon(Icons.privacy_tip_outlined),
-            title: const Text('Account privacy'),
-            subtitle: const Text(
-              'Export your data or schedule account deletion',
-            ),
-            onTap: () =>
-                _openAccountPrivacy(context, widget.accountPrivacyController!),
-          ),
         if (widget.sessionManagementController != null)
           ListTile(
             key: const ValueKey('vendor-signed-in-devices'),
@@ -1311,6 +2315,14 @@ class _VendorOperationsViewState extends State<VendorOperationsView> {
     final provider = widget.onboardingProvider;
     if (provider == null) return;
     await _runOnboarding(() async {
+      if (widget.controller.state.application?.status == 'REJECTED' &&
+          provider is OnboardingDocumentReset) {
+        await (_rejectedDocumentReset ??= (provider as OnboardingDocumentReset)
+            .resetDocuments(
+              reviewKey:
+                  'vendor:${widget.controller.state.application!.id}:${widget.controller.state.application!.revision}',
+            ));
+      }
       final documents = await provider.collectDocuments();
       await widget.controller.submitOnboardingDocuments(documents);
     }, 'Documents submitted for private OCR and KYC review.');
@@ -1322,7 +2334,7 @@ class _VendorOperationsViewState extends State<VendorOperationsView> {
     await _runOnboarding(() async {
       final bank = await provider.tokenizeBankAccount();
       await widget.controller.configureOnboardingBank(bank);
-    }, 'Tokenized bank details submitted for verification.');
+    }, 'Verified bank account submitted for onboarding review.');
   }
 
   Future<void> _configureVendorZones() async {
@@ -1367,41 +2379,63 @@ class _VendorOperationsViewState extends State<VendorOperationsView> {
     } catch (_) {
       if (!mounted) return;
       _onboardingMessage =
-          'The onboarding provider did not return a safe, complete result.';
+          'We couldn’t complete this verification step. Please try again.';
     } finally {
       if (mounted) setState(() => _onboardingBusy = false);
     }
   }
 
-  Widget _statusHeader(String title, String status, bool verified) => Card(
-    child: ListTile(
-      leading: Icon(verified ? Icons.verified : Icons.hourglass_top),
-      title: Text(title),
-      subtitle: Text(status.replaceAll('_', ' ')),
-      trailing: Text(
-        'rev ${widget.controller.state.application?.revision ?? 0}',
-      ),
-    ),
-  );
-
-  Widget _metric(String label, Object value) => Semantics(
-    label: '$label $value',
-    child: SizedBox(
-      width: 148,
-      child: Card(
-        child: Padding(
-          padding: const EdgeInsets.all(Planext4uSpacing.x3),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              Text('$value', style: Theme.of(context).textTheme.titleLarge),
-              Text(label),
-            ],
-          ),
+  Widget _statusHeader(String title, String status, bool verified) {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    final statusLabel = switch (status) {
+      'APPROVED' => 'Your business is approved',
+      'PENDING' || 'SUBMITTED' => 'Verification in progress',
+      'REJECTED' => 'Application needs attention',
+      'SUSPENDED' => 'Business access paused',
+      _ => _operationStatus(status),
+    };
+    return Material(
+      borderRadius: BorderRadius.circular(16),
+      color: colors.surface,
+      child: Padding(
+        padding: const EdgeInsets.all(Planext4uSpacing.x5),
+        child: Row(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Expanded(
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Semantics(
+                    header: true,
+                    child: Text(
+                      title,
+                      style: theme.textTheme.headlineSmall?.copyWith(
+                        color: colors.onSurface,
+                      ),
+                    ),
+                  ),
+                  const SizedBox(height: Planext4uSpacing.x2),
+                  Text(
+                    statusLabel,
+                    style: theme.textTheme.bodyMedium?.copyWith(
+                      color: colors.onSurfaceVariant,
+                    ),
+                  ),
+                ],
+              ),
+            ),
+            const SizedBox(width: Planext4uSpacing.x3),
+            Planext4uIconTile(
+              verified ? Icons.verified_outlined : Icons.pending_outlined,
+              size: 42,
+            ),
+          ],
         ),
       ),
-    ),
-  );
+    );
+  }
 
   Widget _step(
     String title,
@@ -1423,6 +2457,76 @@ class _VendorOperationsViewState extends State<VendorOperationsView> {
   );
 }
 
+final class _VendorQueueInputDialog extends StatefulWidget {
+  const _VendorQueueInputDialog({
+    required this.title,
+    required this.label,
+    required this.isOtp,
+    this.minimumReasonLength = 3,
+  });
+  final int minimumReasonLength;
+  final String title, label;
+  final bool isOtp;
+  @override
+  State<_VendorQueueInputDialog> createState() =>
+      _VendorQueueInputDialogState();
+}
+
+class _VendorQueueInputDialogState extends State<_VendorQueueInputDialog> {
+  final _text = TextEditingController();
+  final _form = GlobalKey<FormState>();
+  @override
+  void dispose() {
+    _text.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) => AlertDialog(
+    title: Text(widget.title),
+    content: Form(
+      key: _form,
+      child: TextFormField(
+        key: ValueKey(
+          widget.isOtp ? 'vendor-service-start-otp' : 'vendor-queue-reason',
+        ),
+        controller: _text,
+        autofocus: true,
+        keyboardType: widget.isOtp
+            ? TextInputType.number
+            : TextInputType.multiline,
+        maxLength: widget.isOtp ? 6 : 500,
+        obscureText: widget.isOtp,
+        enableSuggestions: !widget.isOtp,
+        autocorrect: !widget.isOtp,
+        decoration: InputDecoration(labelText: widget.label),
+        validator: (value) => widget.isOtp
+            ? (RegExp(r'^[0-9]{6}$').hasMatch(value?.trim() ?? '')
+                  ? null
+                  : 'Enter the six-digit customer OTP.')
+            : ((value?.trim().length ?? 0) >= widget.minimumReasonLength
+                  ? null
+                  : 'Enter a reason of at least ${widget.minimumReasonLength} characters.'),
+      ),
+    ),
+    actions: [
+      TextButton(
+        onPressed: () => Navigator.pop(context),
+        child: const Text('Cancel'),
+      ),
+      FilledButton(
+        key: const ValueKey('vendor-queue-confirm'),
+        onPressed: () {
+          if (_form.currentState?.validate() ?? false) {
+            Navigator.pop(context, _text.text.trim());
+          }
+        },
+        child: const Text('Continue'),
+      ),
+    ],
+  );
+}
+
 final class _OnboardingProviderUnavailable extends StatelessWidget {
   const _OnboardingProviderUnavailable({required this.capability, super.key});
 
@@ -1437,7 +2541,7 @@ final class _OnboardingProviderUnavailable extends StatelessWidget {
         leading: const Icon(Icons.lock_outline),
         title: Text('$capability unavailable'),
         subtitle: const Text(
-          'An approved private provider must be configured before this step can continue.',
+          'This step is unavailable right now. Contact support for help completing your application.',
         ),
       ),
     ),
@@ -1709,7 +2813,15 @@ class _VendorFieldVisitDialogState extends State<_VendorFieldVisitDialog> {
 }
 
 final class _VendorRegistrationCard extends StatefulWidget {
-  const _VendorRegistrationCard({required this.controller});
+  const _VendorRegistrationCard({
+    required this.controller,
+    this.profile,
+    this.onSaved,
+    this.onCancel,
+  });
+  final VendorApplication? profile;
+  final Future<void> Function()? onSaved;
+  final VoidCallback? onCancel;
   final VendorOperationsController controller;
   @override
   State<_VendorRegistrationCard> createState() =>
@@ -1717,64 +2829,144 @@ final class _VendorRegistrationCard extends StatefulWidget {
 }
 
 class _VendorRegistrationCardState extends State<_VendorRegistrationCard> {
-  final _business = TextEditingController(text: 'Planext4u Local Services');
-  final _contact = TextEditingController(text: 'Business owner');
+  final _business = TextEditingController();
+  final _contact = TextEditingController();
+  final _businessType = TextEditingController();
+  final _form = GlobalKey<FormState>();
+  bool _saving = false;
+  @override
+  void initState() {
+    super.initState();
+    _business.text = widget.profile?.businessName ?? '';
+    _contact.text = widget.profile?.contactName ?? '';
+    _businessType.text = widget.profile?.businessType ?? '';
+  }
+
   @override
   void dispose() {
     _business.dispose();
     _contact.dispose();
+    _businessType.dispose();
     super.dispose();
   }
 
   @override
-  Widget build(BuildContext context) => Card(
-    child: Padding(
-      padding: const EdgeInsets.all(Planext4uSpacing.x4),
+  Widget build(BuildContext context) {
+    final registering = widget.profile == null;
+    return Form(
+      key: _form,
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          Text(
-            'Register your business',
-            style: Theme.of(context).textTheme.titleLarge,
-          ),
-          const SizedBox(height: Planext4uSpacing.x1),
-          const Text(
-            'Step 1 of 4. Each completed onboarding step is stored by the server with a revision.',
-          ),
-          const SizedBox(height: Planext4uSpacing.x3),
-          TextField(
-            key: const ValueKey('vendor-business-name'),
-            controller: _business,
-            decoration: const InputDecoration(labelText: 'Business name'),
-          ),
-          TextField(
-            controller: _contact,
-            decoration: const InputDecoration(labelText: 'Contact name'),
+          Planext4uPageLead(
+            title: registering
+                ? 'Register your business'
+                : 'Correct business identity',
+            description: registering
+                ? 'Use your registered business details and the legal name held by your bank.'
+                : 'Saving restarts document, field visit, service zone and bank verification.',
+            icon: Icons.storefront_outlined,
           ),
           const SizedBox(height: Planext4uSpacing.x3),
+          Planext4uSectionCard(
+            title: 'Business identity',
+            child: Column(
+              children: [
+                TextFormField(
+                  key: const ValueKey('vendor-business-name'),
+                  controller: _business,
+                  enabled: !_saving,
+                  textCapitalization: TextCapitalization.words,
+                  textInputAction: TextInputAction.next,
+                  decoration: const InputDecoration(labelText: 'Business name'),
+                  validator: _requiredName,
+                ),
+                const SizedBox(height: Planext4uSpacing.x3),
+                TextFormField(
+                  key: const ValueKey('vendor-contact-name'),
+                  controller: _contact,
+                  enabled: !_saving,
+                  textCapitalization: TextCapitalization.words,
+                  textInputAction: TextInputAction.next,
+                  validator: _requiredName,
+                  decoration: const InputDecoration(
+                    labelText: 'Legal contact name (as held by bank)',
+                  ),
+                ),
+                const SizedBox(height: Planext4uSpacing.x3),
+                TextFormField(
+                  key: const ValueKey('vendor-business-type'),
+                  controller: _businessType,
+                  enabled: !_saving,
+                  textCapitalization: TextCapitalization.sentences,
+                  decoration: const InputDecoration(labelText: 'Business type'),
+                  validator: _requiredName,
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: Planext4uSpacing.x4),
           FilledButton(
             key: const ValueKey('vendor-register'),
-            onPressed: () => widget.controller.register(
-              businessName: _business.text.trim(),
-              businessType: 'Local services',
-              contactName: _contact.text.trim(),
+            onPressed: _saving ? null : _save,
+            child: Text(
+              registering
+                  ? 'Start verified onboarding'
+                  : 'Save and restart verification',
             ),
-            child: const Text('Start verified onboarding'),
           ),
+          if (widget.onCancel != null)
+            TextButton(
+              onPressed: _saving ? null : widget.onCancel,
+              child: const Text('Cancel'),
+            ),
         ],
       ),
-    ),
-  );
+    );
+  }
+
+  String? _requiredName(String? value) =>
+      (value?.trim().length ?? 0) < 3 || (value?.length ?? 0) > 120
+      ? 'Enter 3–120 characters.'
+      : null;
+  Future<void> _save() async {
+    if (!(_form.currentState?.validate() ?? false)) return;
+    setState(() => _saving = true);
+    try {
+      if (widget.profile == null) {
+        await widget.controller.register(
+          businessName: _business.text.trim(),
+          businessType: _businessType.text.trim(),
+          contactName: _contact.text.trim(),
+        );
+      } else {
+        await widget.controller.correctProfile(
+          businessName: _business.text.trim(),
+          businessType: _businessType.text.trim(),
+          contactName: _contact.text.trim(),
+        );
+      }
+      if (widget.controller.state.status == OperationsStatus.ready) {
+        await widget.onSaved?.call();
+      }
+    } finally {
+      if (mounted) setState(() => _saving = false);
+    }
+  }
 }
 
 final class _RiderRegistrationCard extends StatefulWidget {
   const _RiderRegistrationCard({
     required this.controller,
     required this.provider,
+    this.profile,
+    this.onSubmitted,
   });
 
   final RiderOperationsController controller;
   final RiderOnboardingProvider? provider;
+  final RiderProfile? profile;
+  final VoidCallback? onSubmitted;
 
   @override
   State<_RiderRegistrationCard> createState() => _RiderRegistrationCardState();
@@ -1789,6 +2981,39 @@ class _RiderRegistrationCardState extends State<_RiderRegistrationCard> {
   bool _dutyLocationConsent = false;
   bool _busy = false;
   String? _message;
+  int _uploadedDocuments = 0;
+
+  Future<void>? _documentReset;
+  @override
+  void initState() {
+    super.initState();
+    final profile = widget.profile;
+    if (profile != null) {
+      _fullName.text = profile.fullName;
+      _vehicleNumber.text = profile.vehicleNumber;
+      _zones.text = profile.zones.join(', ');
+      _vehicleType =
+          const {
+            'BICYCLE',
+            'MOTORBIKE',
+            'CAR',
+            'VAN',
+          }.contains(profile.vehicleType)
+          ? profile.vehicleType
+          : 'MOTORBIKE';
+    }
+  }
+
+  Future<void> _prepareDocuments() {
+    final provider = widget.provider;
+    if (widget.profile == null || provider is! OnboardingDocumentReset) {
+      return Future.value();
+    }
+    return _documentReset ??= (provider as OnboardingDocumentReset)
+        .resetDocuments(
+          reviewKey: 'rider:${widget.profile!.id}:${widget.profile!.revision}',
+        );
+  }
 
   @override
   void dispose() {
@@ -1804,16 +3029,19 @@ class _RiderRegistrationCardState extends State<_RiderRegistrationCard> {
     child: Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        const Planext4uSectionHeader(
+        const Planext4uPageLead(
           title: 'Rider onboarding',
-          subtitle:
-              'KYC files and bank details stay with approved private providers. Only opaque references are sent to Planext4u.',
+          description:
+              'Add your delivery details, then verify your documents and bank account.',
+          icon: Icons.two_wheeler_outlined,
         ),
-        const SizedBox(height: Planext4uSpacing.x3),
-        if (widget.provider == null)
+        const SizedBox(height: Planext4uSpacing.x4),
+        if (widget.profile?.reviewReason.isNotEmpty == true)
+          Text('Review feedback: ${widget.profile!.reviewReason}'),
+        if (!_bankProviderAvailable(widget.provider))
           const _OnboardingProviderUnavailable(
             key: ValueKey('rider-register-provider-unavailable'),
-            capability: 'Rider KYC and bank verification',
+            capability: 'Bank verification',
           ),
         if (_message != null)
           Semantics(
@@ -1825,87 +3053,116 @@ class _RiderRegistrationCardState extends State<_RiderRegistrationCard> {
               ),
             ),
           ),
-        TextFormField(
-          key: const ValueKey('rider-registration-name'),
-          controller: _fullName,
-          enabled: !_busy,
-          maxLength: 120,
-          textCapitalization: TextCapitalization.words,
-          decoration: const InputDecoration(labelText: 'Full name'),
-          validator: (value) {
-            final length = value?.trim().length ?? 0;
-            return length < 2 ? 'Enter your full name.' : null;
-          },
-        ),
-        const SizedBox(height: Planext4uSpacing.x2),
-        DropdownButtonFormField<String>(
-          key: const ValueKey('rider-registration-vehicle-type'),
-          initialValue: _vehicleType,
-          decoration: const InputDecoration(labelText: 'Vehicle type'),
-          items: const [
-            DropdownMenuItem(value: 'BICYCLE', child: Text('Bicycle')),
-            DropdownMenuItem(value: 'MOTORBIKE', child: Text('Motorbike')),
-            DropdownMenuItem(value: 'CAR', child: Text('Car')),
-            DropdownMenuItem(value: 'VAN', child: Text('Van')),
-          ],
-          onChanged: _busy
-              ? null
-              : (value) {
-                  if (value != null) setState(() => _vehicleType = value);
+        Planext4uSectionCard(
+          title: 'Delivery details',
+          child: Column(
+            children: [
+              TextFormField(
+                key: const ValueKey('rider-registration-name'),
+                controller: _fullName,
+                enabled: !_busy,
+                maxLength: 120,
+                textCapitalization: TextCapitalization.words,
+                decoration: const InputDecoration(labelText: 'Full name'),
+                validator: (value) {
+                  final length = value?.trim().length ?? 0;
+                  return length < 2 ? 'Enter your full name.' : null;
                 },
-        ),
-        const SizedBox(height: Planext4uSpacing.x2),
-        TextFormField(
-          key: const ValueKey('rider-registration-vehicle-number'),
-          controller: _vehicleNumber,
-          enabled: !_busy,
-          maxLength: 20,
-          textCapitalization: TextCapitalization.characters,
-          decoration: const InputDecoration(labelText: 'Vehicle number'),
-          validator: (value) =>
-              !RegExp(r'^[A-Za-z0-9 -]{4,20}$').hasMatch(value?.trim() ?? '')
-              ? 'Enter a valid vehicle number.'
-              : null,
-        ),
-        const SizedBox(height: Planext4uSpacing.x2),
-        TextFormField(
-          key: const ValueKey('rider-registration-zones'),
-          controller: _zones,
-          enabled: !_busy,
-          keyboardType: TextInputType.number,
-          decoration: const InputDecoration(
-            labelText: 'Service postal codes',
-            helperText: 'Comma-separated, 4–10 digits each.',
+              ),
+              const SizedBox(height: Planext4uSpacing.x2),
+              DropdownButtonFormField<String>(
+                key: const ValueKey('rider-registration-vehicle-type'),
+                initialValue: _vehicleType,
+                decoration: const InputDecoration(labelText: 'Vehicle type'),
+                items: const [
+                  DropdownMenuItem(value: 'BICYCLE', child: Text('Bicycle')),
+                  DropdownMenuItem(
+                    value: 'MOTORBIKE',
+                    child: Text('Motorbike'),
+                  ),
+                  DropdownMenuItem(value: 'CAR', child: Text('Car')),
+                  DropdownMenuItem(value: 'VAN', child: Text('Van')),
+                ],
+                onChanged: _busy
+                    ? null
+                    : (value) {
+                        if (value != null) setState(() => _vehicleType = value);
+                      },
+              ),
+              const SizedBox(height: Planext4uSpacing.x2),
+              TextFormField(
+                key: const ValueKey('rider-registration-vehicle-number'),
+                controller: _vehicleNumber,
+                enabled: !_busy,
+                maxLength: 20,
+                textCapitalization: TextCapitalization.characters,
+                decoration: const InputDecoration(labelText: 'Vehicle number'),
+                validator: (value) =>
+                    !RegExp(
+                      r'^[A-Za-z0-9 -]{4,20}$',
+                    ).hasMatch(value?.trim() ?? '')
+                    ? 'Enter a valid vehicle number.'
+                    : null,
+              ),
+              const SizedBox(height: Planext4uSpacing.x2),
+              TextFormField(
+                key: const ValueKey('rider-registration-zones'),
+                controller: _zones,
+                enabled: !_busy,
+                keyboardType: TextInputType.number,
+                decoration: const InputDecoration(
+                  labelText: 'Service postal codes',
+                  helperText: 'Comma-separated, 4–10 digits each.',
+                ),
+                validator: (value) {
+                  final zones = _normalizedZones(value);
+                  return zones.isEmpty ||
+                          zones.any(
+                            (zone) => !RegExp(r'^[0-9]{4,10}$').hasMatch(zone),
+                          )
+                      ? 'Enter valid service postal codes.'
+                      : null;
+                },
+              ),
+            ],
           ),
-          validator: (value) {
-            final zones = _normalizedZones(value);
-            return zones.isEmpty ||
-                    zones.any(
-                      (zone) => !RegExp(r'^[0-9]{4,10}$').hasMatch(zone),
-                    )
-                ? 'Enter valid service postal codes.'
-                : null;
-          },
         ),
-        CheckboxListTile(
-          key: const ValueKey('rider-duty-location-consent'),
-          contentPadding: EdgeInsets.zero,
-          value: _dutyLocationConsent,
-          onChanged: _busy
-              ? null
-              : (value) =>
-                    setState(() => _dutyLocationConsent = value ?? false),
-          title: const Text(
-            'I agree to share location only while I am on duty.',
-          ),
-          subtitle: const Text(
-            'Duty cannot start without this consent. Location stops when duty ends.',
+        const SizedBox(height: Planext4uSpacing.x4),
+        Planext4uSectionCard(
+          title: 'Location during duty',
+          child: CheckboxListTile(
+            key: const ValueKey('rider-duty-location-consent'),
+            contentPadding: EdgeInsets.zero,
+            value: _dutyLocationConsent,
+            onChanged: _busy
+                ? null
+                : (value) =>
+                      setState(() => _dutyLocationConsent = value ?? false),
+            title: const Text(
+              'I agree to share location only while I am on duty.',
+            ),
+            subtitle: const Text(
+              'Duty cannot start without this consent. Location stops when duty ends.',
+            ),
           ),
         ),
-        const SizedBox(height: Planext4uSpacing.x2),
+        const SizedBox(height: Planext4uSpacing.x4),
+        if (widget.provider is RiderDocumentCollectionProvider)
+          OutlinedButton.icon(
+            key: const ValueKey('rider-upload-documents'),
+            onPressed: _busy ? null : _collectDocuments,
+            icon: const Icon(Icons.upload_file),
+            label: Text(
+              _uploadedDocuments == 0
+                  ? 'Upload private KYC documents'
+                  : '$_uploadedDocuments documents uploaded',
+            ),
+          ),
         FilledButton.icon(
           key: const ValueKey('rider-submit-registration'),
-          onPressed: widget.provider == null || _busy ? null : _submit,
+          onPressed: !_bankProviderAvailable(widget.provider) || _busy
+              ? null
+              : _submit,
           icon: _busy
               ? const SizedBox.square(
                   dimension: 18,
@@ -1917,6 +3174,36 @@ class _RiderRegistrationCardState extends State<_RiderRegistrationCard> {
       ],
     ),
   );
+
+  Future<void> _collectDocuments() async {
+    final provider = widget.provider;
+    if (provider is! RiderDocumentCollectionProvider || _busy) return;
+    setState(() {
+      _busy = true;
+      _message = null;
+    });
+    try {
+      await _prepareDocuments();
+      final documents = await (provider as RiderDocumentCollectionProvider)
+          .collectDocuments(vehicleType: _vehicleType);
+      if (mounted) {
+        setState(() {
+          _uploadedDocuments = documents.length;
+          _message =
+              'Private documents uploaded. Bank verification is still required before registration.';
+        });
+      }
+    } catch (_) {
+      if (mounted) {
+        setState(
+          () => _message =
+              'Private document upload was not completed. Retry to resume.',
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _busy = false);
+    }
+  }
 
   Future<void> _submit() async {
     if (!(_form.currentState?.validate() ?? false)) return;
@@ -1933,20 +3220,33 @@ class _RiderRegistrationCardState extends State<_RiderRegistrationCard> {
       _message = null;
     });
     try {
-      final evidence = await provider.collectEvidence(
+      await _prepareDocuments();
+      final evidence = provider is NamedRiderOnboardingProvider
+          ? await (provider as NamedRiderOnboardingProvider)
+                .collectEvidenceForPerson(
+                  vehicleType: _vehicleType,
+                  holderName: _fullName.text.trim(),
+                )
+          : await provider.collectEvidence(vehicleType: _vehicleType);
+      final draft = RiderRegistrationDraft(
+        fullName: _fullName.text,
         vehicleType: _vehicleType,
+        vehicleNumber: _vehicleNumber.text,
+        documents: evidence.documents,
+        bankReference: evidence.bankReference,
+        zones: _normalizedZones(_zones.text),
+        dutyLocationConsent: _dutyLocationConsent,
       );
-      await widget.controller.register(
-        RiderRegistrationDraft(
-          fullName: _fullName.text,
-          vehicleType: _vehicleType,
-          vehicleNumber: _vehicleNumber.text,
-          documents: evidence.documents,
-          bankReference: evidence.bankReference,
-          zones: _normalizedZones(_zones.text),
-          dutyLocationConsent: _dutyLocationConsent,
-        ),
-      );
+      if (widget.profile == null) {
+        await widget.controller.register(draft);
+      } else {
+        await widget.controller.resubmit(draft);
+      }
+      if (mounted &&
+          widget.controller.state.status != OperationsStatus.failure &&
+          widget.controller.state.status != OperationsStatus.offline) {
+        widget.onSubmitted?.call();
+      }
       if (!mounted) return;
       if (widget.controller.state.status != OperationsStatus.ready) {
         _message = 'Registration was not accepted. Review and try again.';
@@ -1954,7 +3254,7 @@ class _RiderRegistrationCardState extends State<_RiderRegistrationCard> {
     } catch (_) {
       if (!mounted) return;
       _message =
-          'The onboarding provider did not return a safe, complete result.';
+          'We couldn’t complete this verification step. Please try again.';
     } finally {
       if (mounted) setState(() => _busy = false);
     }
@@ -2002,7 +3302,9 @@ final class RiderOperationsView extends StatefulWidget {
 }
 
 class _RiderOperationsViewState extends State<RiderOperationsView> {
-  _RiderTaskView _taskView = _RiderTaskView.offers;
+  bool _editingOnboarding = false;
+  _RiderTaskView? _taskView;
+  Timer? _offerTimer;
   @override
   void initState() {
     super.initState();
@@ -2011,6 +3313,7 @@ class _RiderOperationsViewState extends State<RiderOperationsView> {
       unawaited(widget.controller.load());
     }
     _loadDestination();
+    _scheduleOfferTick();
   }
 
   @override
@@ -2019,8 +3322,16 @@ class _RiderOperationsViewState extends State<RiderOperationsView> {
     if (oldWidget.controller != widget.controller) {
       oldWidget.controller.removeListener(_changed);
       widget.controller.addListener(_changed);
+      _taskView = null;
+      if (widget.controller.state.status == OperationsStatus.idle) {
+        unawaited(widget.controller.load());
+      }
     }
-    if (oldWidget.destination.id != widget.destination.id) _loadDestination();
+    if (oldWidget.controller != widget.controller ||
+        oldWidget.destination.id != widget.destination.id) {
+      _loadDestination();
+      _scheduleOfferTick();
+    }
   }
 
   void _loadDestination() {
@@ -2033,40 +3344,97 @@ class _RiderOperationsViewState extends State<RiderOperationsView> {
 
   @override
   void dispose() {
+    _offerTimer?.cancel();
     widget.controller.removeListener(_changed);
     super.dispose();
   }
 
   void _changed() {
-    if (mounted) setState(() {});
+    if (!mounted) return;
+    setState(() {});
+    _scheduleOfferTick();
+  }
+
+  _RiderTaskView _selectedTaskView(RiderOperationsState state) {
+    if (_taskView case final selected?) return selected;
+    if (state.offers.isNotEmpty) return _RiderTaskView.offers;
+    if (state.tasks.any((task) => !task.isTerminal)) {
+      return _RiderTaskView.active;
+    }
+    return state.tasks.isEmpty ? _RiderTaskView.offers : _RiderTaskView.history;
+  }
+
+  void _scheduleOfferTick() {
+    _offerTimer?.cancel();
+    final controller = widget.controller;
+    final state = controller.state;
+    if (widget.destination.id != 'assignments' ||
+        _selectedTaskView(state) != _RiderTaskView.offers) {
+      return;
+    }
+    Duration? next;
+    for (final offer in state.offers) {
+      final remaining = controller.offerRemaining(offer);
+      if (remaining == Duration.zero) continue;
+      final partialSecond =
+          remaining.inMicroseconds % Duration.microsecondsPerSecond;
+      final tick = partialSecond == 0
+          ? const Duration(seconds: 1)
+          : Duration(microseconds: partialSecond);
+      if (next == null || tick < next) next = tick;
+    }
+    if (next != null) _offerTimer = Timer(next, _changed);
   }
 
   @override
   Widget build(BuildContext context) {
     final state = widget.controller.state;
-    if (state.status == OperationsStatus.loading && state.profile == null) {
-      return const Planext4uStatePanel(
-        state: Planext4uViewState.loading,
-        title: 'Loading rider workspace',
-        message: 'Restoring duty, task and offline sync state.',
+    final privacy = widget.accountPrivacyController;
+    final privacyEntry = widget.destination.id == 'profile' && privacy != null
+        ? AccountPrivacyEntry(
+            key: const ValueKey('rider-account-privacy'),
+            controller: privacy,
+          )
+        : null;
+    if (widget.destination.id != 'emergency' &&
+        state.status == OperationsStatus.loading &&
+        state.profile == null) {
+      return _workspaceStateWithPrivacy(
+        const Planext4uStatePanel(
+          state: Planext4uViewState.loading,
+          title: 'Loading rider workspace',
+          message: 'Restoring your duty and delivery tasks.',
+        ),
+        privacyEntry,
       );
     }
-    if (state.profile == null && state.status == OperationsStatus.offline) {
-      return Planext4uStatePanel(
-        state: Planext4uViewState.offline,
-        title: 'Rider workspace is offline',
-        message: 'Reconnect before starting a new duty session.',
-        actionLabel: 'Try again',
-        onAction: widget.controller.load,
+    if (widget.destination.id != 'emergency' &&
+        state.profile == null &&
+        state.status == OperationsStatus.offline) {
+      return _workspaceStateWithPrivacy(
+        Planext4uStatePanel(
+          state: Planext4uViewState.offline,
+          title: 'Rider workspace is offline',
+          message: 'Reconnect before starting a new duty session.',
+          actionLabel: 'Try again',
+          onAction: widget.controller.load,
+        ),
+        privacyEntry,
       );
     }
-    if (state.profile == null && state.status == OperationsStatus.failure) {
-      return Planext4uStatePanel(
-        state: Planext4uViewState.error,
-        title: 'Rider workspace unavailable',
-        message: 'Duty state could not be restored safely.',
-        actionLabel: 'Try again',
-        onAction: widget.controller.load,
+    if (widget.destination.id != 'emergency' &&
+        state.profile == null &&
+        state.status == OperationsStatus.failure) {
+      return _workspaceStateWithPrivacy(
+        Planext4uStatePanel(
+          state: Planext4uViewState.error,
+          title: 'Rider workspace unavailable',
+          message:
+              'We couldn’t confirm your duty status. Refresh before continuing.',
+          actionLabel: 'Try again',
+          onAction: widget.controller.load,
+        ),
+        privacyEntry,
       );
     }
     return RefreshIndicator(
@@ -2074,16 +3442,15 @@ class _RiderOperationsViewState extends State<RiderOperationsView> {
       child: ListView(
         key: ValueKey('rider-${widget.destination.id}-view'),
         padding: const EdgeInsets.all(Planext4uSpacing.x4),
+        physics: widget.destination.id == 'assignments'
+            ? const AlwaysScrollableScrollPhysics()
+            : null,
         children: [
+          ?privacyEntry,
           if (state.message != null)
             MaterialBanner(
               content: Text(state.message!),
               actions: [
-                if (state.pendingCommands > 0)
-                  TextButton(
-                    onPressed: widget.controller.recoverOffline,
-                    child: const Text('Sync now'),
-                  ),
                 TextButton(
                   onPressed: widget.controller.clearMessage,
                   child: const Text('Dismiss'),
@@ -2117,82 +3484,167 @@ class _RiderOperationsViewState extends State<RiderOperationsView> {
 
   Widget _duty(RiderOperationsState state) {
     final profile = state.profile;
-    if (profile == null) {
+    if (profile == null ||
+        _editingOnboarding ||
+        profile.status == 'SUSPENDED') {
       return _RiderRegistrationCard(
         controller: widget.controller,
         provider: widget.onboardingProvider,
+        profile: profile,
+        onSubmitted: () => setState(() => _editingOnboarding = false),
       );
     }
     if (profile.status != 'APPROVED') {
-      return Planext4uStatePanel(
-        state: Planext4uViewState.empty,
-        title: 'Verification in progress',
-        message:
-            '${profile.status.replaceAll('_', ' ')} • ${profile.vehicleNumber}\n'
-            'You can start duty after KYC and bank approval.',
-        actionLabel: 'Refresh',
-        onAction: widget.controller.load,
+      return Column(
+        children: [
+          Planext4uStatePanel(
+            state: Planext4uViewState.empty,
+            title: 'Verification in progress',
+            message:
+                '${profile.status.replaceAll('_', ' ')} • ${profile.vehicleNumber}\n'
+                'You can start duty after KYC and bank approval.',
+            actionLabel: 'Refresh',
+            onAction: widget.controller.load,
+          ),
+          OutlinedButton(
+            onPressed: () => setState(() => _editingOnboarding = true),
+            child: const Text('Update application'),
+          ),
+        ],
       );
     }
     final active = {'ACTIVE', 'ONLINE'}.contains(state.duty?.status);
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    final background = active ? colors.primary : colors.surface;
+    final foreground = active ? colors.onPrimary : colors.onSurface;
+    final indicator = active
+        ? foreground.withValues(alpha: .15)
+        : colors.primaryContainer;
+    final openTasks = RoleWorkspaceNavigation.action(context, 'assignments');
+    final activeJobs = state.tasks.where((task) => !task.isTerminal).length;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        _locationReadiness(state),
-        const SizedBox(height: Planext4uSpacing.x3),
-        Semantics(
-          liveRegion: true,
-          child: Card(
-            color: active
-                ? Theme.of(context).colorScheme.primaryContainer
-                : null,
-            child: ListTile(
-              leading: Icon(
-                active ? Icons.online_prediction : Icons.offline_bolt_outlined,
-              ),
-              title: Text(active ? 'You’re on duty' : 'You’re off duty'),
-              subtitle: Text(
-                active
-                    ? 'Zone ${state.duty!.zoneId} • ${state.duty!.activeTasks} active tasks'
-                    : 'Go online to receive atomic delivery offers.',
-              ),
+        Material(
+          color: background,
+          shape: RoundedRectangleBorder(
+            borderRadius: BorderRadius.circular(Planext4uRadii.hero),
+            side: BorderSide(
+              color: active ? background : colors.outlineVariant,
+            ),
+          ),
+          child: Padding(
+            padding: const EdgeInsets.all(Planext4uSpacing.x5),
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Expanded(
+                      child: Semantics(
+                        header: true,
+                        liveRegion: true,
+                        child: Text(
+                          active ? 'You’re on duty' : 'You’re off duty',
+                          style: theme.textTheme.headlineMedium?.copyWith(
+                            color: foreground,
+                          ),
+                        ),
+                      ),
+                    ),
+                    const SizedBox(width: Planext4uSpacing.x3),
+                    Planext4uIconTile(
+                      active
+                          ? Icons.sensors_rounded
+                          : Icons.two_wheeler_rounded,
+                      size: 52,
+                      background: indicator,
+                      foreground: active
+                          ? foreground
+                          : colors.onPrimaryContainer,
+                    ),
+                  ],
+                ),
+                const SizedBox(height: Planext4uSpacing.x2),
+                Text(
+                  active
+                      ? 'Zone ${state.duty!.zoneId} • ${state.duty!.activeTasks} active tasks'
+                      : 'Go online to receive delivery requests.',
+                  style: theme.textTheme.bodyMedium?.copyWith(
+                    color: active ? foreground : colors.onSurfaceVariant,
+                  ),
+                ),
+                const SizedBox(height: Planext4uSpacing.x3),
+                Divider(color: foreground.withValues(alpha: .16)),
+                const SizedBox(height: Planext4uSpacing.x3),
+                FilledButton.icon(
+                  key: const ValueKey('rider-duty-toggle'),
+                  style: FilledButton.styleFrom(
+                    minimumSize: const Size(48, 54),
+                    backgroundColor: active ? foreground : colors.primary,
+                    foregroundColor: active ? background : colors.onPrimary,
+                    disabledBackgroundColor: active
+                        ? indicator
+                        : colors.surfaceContainerLow,
+                    disabledForegroundColor: active
+                        ? foreground
+                        : colors.onSurfaceVariant,
+                  ),
+                  onPressed: state.status == OperationsStatus.submitting
+                      ? null
+                      : active
+                      ? widget.controller.endDuty
+                      : widget.controller.startDuty,
+                  icon: Icon(
+                    active ? Icons.stop_rounded : Icons.play_arrow_rounded,
+                  ),
+                  label: Text(active ? 'End duty' : 'Start duty'),
+                ),
+              ],
             ),
           ),
         ),
-        const SizedBox(height: Planext4uSpacing.x3),
-        FilledButton(
-          key: const ValueKey('rider-duty-toggle'),
-          onPressed: active
-              ? widget.controller.endDuty
-              : widget.controller.startDuty,
-          child: Text(active ? 'End duty' : 'Start duty'),
-        ),
-        if (active)
-          OutlinedButton.icon(
-            onPressed: state.locationStatus == RiderLocationStatus.tracking
-                ? () => widget.controller.updateLocation(
-                    latitude: 13.0827,
-                    longitude: 80.2707,
-                    accuracyMeters: 8,
-                  )
-                : null,
-            icon: const Icon(Icons.my_location),
-            label: const Text('Share live location while on task'),
+        const SizedBox(height: Planext4uSpacing.x4),
+        Semantics(liveRegion: true, child: _locationReadiness(state, active)),
+        const SizedBox(height: Planext4uSpacing.x5),
+        const Planext4uSectionHeader(title: 'Shift tools'),
+        const SizedBox(height: Planext4uSpacing.x2),
+        if (openTasks != null) ...[
+          Planext4uActionTile(
+            key: const ValueKey('rider-duty-tasks'),
+            icon: Icons.route_outlined,
+            title: 'Delivery tasks',
+            detail: activeJobs > 0
+                ? '$activeJobs active ${activeJobs == 1 ? 'delivery' : 'deliveries'}'
+                : 'Review offers, active jobs and history',
+            prominent: activeJobs > 0,
+            onTap: () {
+              if (activeJobs > 0) {
+                setState(() => _taskView = _RiderTaskView.active);
+              }
+              openTasks();
+            },
           ),
-        const SizedBox(height: Planext4uSpacing.x3),
-        Text(
-          'Location is sent only while on duty, uses monotonic sequence numbers, expires server-side, and pauses when permission is removed.',
-          style: Theme.of(context).textTheme.bodySmall,
-        ),
+        ],
       ],
     );
   }
 
-  Widget _locationReadiness(RiderOperationsState state) {
+  Widget _locationReadiness(RiderOperationsState state, bool active) {
+    final checkStatus = TextButton(
+      onPressed:
+          state.status == OperationsStatus.loading ||
+              state.status == OperationsStatus.submitting
+          ? null
+          : widget.controller.load,
+      child: Text(Planext4uLocalizations.of(context).checkStatus),
+    );
     final issue = switch (state.locationStatus) {
       RiderLocationStatus.serviceDisabled => (
         'Location services are off',
-        'Enable device location services before starting duty.',
+        'Enable device location services to share location during duty.',
       ),
       RiderLocationStatus.permissionDenied => (
         'Location permission denied',
@@ -2200,126 +3652,273 @@ class _RiderOperationsViewState extends State<RiderOperationsView> {
       ),
       RiderLocationStatus.permissionPermanentlyDenied => (
         'Location permission blocked',
-        'Open app settings and allow location before starting duty.',
+        'Open app settings and allow location for duty.',
       ),
       RiderLocationStatus.unavailable => (
-        'Location provider unavailable',
-        'Duty tracking needs the configured device location provider.',
+        'Location tracking unavailable',
+        active
+            ? 'Location is not being shared. Check your status to try again, or end duty.'
+            : 'Location tracking is unavailable on this device. Contact support before starting duty.',
       ),
       _ => null,
     };
     if (issue != null) {
-      return Planext4uStatePanel(
-        state: Planext4uViewState.permissionDenied,
-        title: issue.$1,
-        message: issue.$2,
-        actionLabel: state.locationStatus == RiderLocationStatus.unavailable
-            ? null
-            : 'Open settings',
-        onAction: widget.controller.openLocationSettings,
+      return Card(
+        child: Padding(
+          padding: const EdgeInsets.all(Planext4uSpacing.x4),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  const Icon(Icons.location_off_outlined),
+                  const SizedBox(width: Planext4uSpacing.x3),
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text(
+                          issue.$1,
+                          style: Theme.of(context).textTheme.titleSmall,
+                        ),
+                        const SizedBox(height: Planext4uSpacing.x2),
+                        Text(issue.$2),
+                      ],
+                    ),
+                  ),
+                ],
+              ),
+              if (active ||
+                  state.locationStatus != RiderLocationStatus.unavailable) ...[
+                const SizedBox(height: Planext4uSpacing.x3),
+                Wrap(
+                  spacing: Planext4uSpacing.x2,
+                  runSpacing: Planext4uSpacing.x2,
+                  children: [
+                    if (state.locationStatus != RiderLocationStatus.unavailable)
+                      OutlinedButton(
+                        onPressed: widget.controller.openLocationSettings,
+                        child: const Text('Open settings'),
+                      ),
+                    if (active) checkStatus,
+                  ],
+                ),
+              ],
+            ],
+          ),
+        ),
       );
     }
     final tracking = state.locationStatus == RiderLocationStatus.tracking;
-    return Card(
-      child: ListTile(
-        leading: Icon(
-          tracking ? Icons.location_searching : Icons.location_on_outlined,
+    if (active && !tracking) {
+      return Card(
+        child: Padding(
+          padding: const EdgeInsets.all(Planext4uSpacing.x4),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              Text(
+                'Location sharing is paused',
+                style: Theme.of(context).textTheme.titleSmall,
+              ),
+              const SizedBox(height: Planext4uSpacing.x2),
+              const Text('Check your duty status before sharing again.'),
+              checkStatus,
+            ],
+          ),
         ),
-        title: Text(tracking ? 'Location tracking active' : 'Location ready'),
-        subtitle: Text(
-          tracking
-              ? 'Updates stop automatically when duty ends.'
-              : 'Tracking starts only after you begin duty.',
-        ),
-        trailing: Planext4uStatusPill(
-          label: tracking ? 'Tracking' : 'Ready',
-          tone: tracking
-              ? Planext4uStatusTone.success
-              : Planext4uStatusTone.info,
-        ),
+      );
+    }
+    return Planext4uSectionCard(
+      icon: tracking ? Icons.location_searching : Icons.location_on_outlined,
+      title: tracking ? 'Location tracking active' : 'Location sharing is off',
+      child: Text(
+        tracking
+            ? 'Updates stop automatically when duty ends.'
+            : 'Location is shared only while you’re on duty.',
+        style: Theme.of(context).textTheme.bodyMedium,
       ),
     );
   }
 
   Widget _assignments(RiderOperationsState state) {
+    final strings = Planext4uLocalizations.of(context);
+    final pickupBusy =
+        state.status == OperationsStatus.loading ||
+        state.status == OperationsStatus.submitting;
     final activeTasks = state.tasks
         .where((task) => !task.isTerminal)
         .toList(growable: false);
     final history = state.tasks
         .where((task) => task.isTerminal)
         .toList(growable: false);
-    final effectiveView = switch (_taskView) {
-      _RiderTaskView.offers
-          when state.offers.isEmpty && activeTasks.isNotEmpty =>
-        _RiderTaskView.active,
-      _RiderTaskView.offers when state.offers.isEmpty && history.isNotEmpty =>
-        _RiderTaskView.history,
-      _RiderTaskView.active when activeTasks.isEmpty && history.isNotEmpty =>
-        _RiderTaskView.history,
-      final value => value,
-    };
+    final effectiveView = _selectedTaskView(state);
     final tasks = switch (effectiveView) {
       _RiderTaskView.offers => state.offers,
       _RiderTaskView.active => activeTasks,
       _RiderTaskView.history => history,
     };
+    final onDuty = {'ACTIVE', 'ONLINE'}.contains(state.duty?.status);
+    final openDuty = effectiveView == _RiderTaskView.offers && !onDuty
+        ? RoleWorkspaceNavigation.action(context, 'duty')
+        : null;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        SegmentedButton<_RiderTaskView>(
-          segments: const [
-            ButtonSegment(
+        if (state.profile?.status == 'APPROVED' && state.duty != null) ...[
+          Align(
+            alignment: AlignmentDirectional.centerStart,
+            child: Semantics(
+              liveRegion: true,
+              child: Planext4uStatusPill(
+                label: onDuty ? 'On duty' : 'Off duty',
+                tone: onDuty
+                    ? Planext4uStatusTone.success
+                    : Planext4uStatusTone.neutral,
+              ),
+            ),
+          ),
+          const SizedBox(height: Planext4uSpacing.x2),
+        ],
+        Planext4uSectionPicker<_RiderTaskView>(
+          choices: const [
+            (
               value: _RiderTaskView.offers,
-              icon: Icon(Icons.timer_outlined),
-              label: Text('Offers'),
+              label: 'Offers',
+              icon: Icons.sensors_outlined,
             ),
-            ButtonSegment(
+            (
               value: _RiderTaskView.active,
-              icon: Icon(Icons.route_outlined),
-              label: Text('Active jobs'),
+              label: 'Active jobs',
+              icon: Icons.route_outlined,
             ),
-            ButtonSegment(
+            (
               value: _RiderTaskView.history,
-              icon: Icon(Icons.history),
-              label: Text('History'),
+              label: 'History',
+              icon: Icons.history_rounded,
             ),
           ],
-          selected: {effectiveView},
-          onSelectionChanged: (value) =>
-              setState(() => _taskView = value.single),
+          selected: effectiveView,
+          onChanged: (value) {
+            setState(() => _taskView = value);
+            _scheduleOfferTick();
+          },
         ),
         const SizedBox(height: Planext4uSpacing.x3),
         if (state.pendingCommands > 0)
-          ListTile(
-            leading: const Icon(Icons.cloud_upload_outlined),
-            title: Text('${state.pendingCommands} offline actions pending'),
-            subtitle: const Text('They will replay in device sequence order.'),
-            trailing: TextButton(
-              onPressed: widget.controller.recoverOffline,
-              child: const Text('Sync'),
+          Card(
+            child: Padding(
+              padding: const EdgeInsets.all(Planext4uSpacing.x3),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Semantics(
+                    container: true,
+                    liveRegion: true,
+                    child: Text(
+                      strings.riderPickupRecoveryTitle(state.pendingCommands),
+                      style: Theme.of(context).textTheme.titleSmall,
+                    ),
+                  ),
+                  Text(strings.riderPickupRecoveryHint),
+                  TextButton.icon(
+                    key: const ValueKey('retry-rider-pickup'),
+                    onPressed: pickupBusy
+                        ? null
+                        : widget.controller.recoverOffline,
+                    icon: const Icon(Icons.refresh),
+                    label: Text(
+                      strings.retryRiderPickup(state.pendingCommands),
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
+        if (!state.completionRecoveryReady ||
+            state.pendingCompletionTaskIds.isNotEmpty)
+          Card(
+            child: Padding(
+              padding: const EdgeInsets.all(Planext4uSpacing.x3),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Semantics(
+                    container: true,
+                    liveRegion: true,
+                    child: Text(
+                      state.completionRecoveryReady
+                          ? 'Delivery confirmation pending'
+                          : pickupBusy
+                          ? 'Checking saved delivery confirmations'
+                          : 'Saved delivery confirmations unavailable',
+                      style: Theme.of(context).textTheme.titleSmall,
+                    ),
+                  ),
+                  const Text(
+                    'Check the result before submitting evidence again.',
+                  ),
+                  TextButton.icon(
+                    key: const ValueKey('check-delivery-confirmation'),
+                    onPressed: pickupBusy
+                        ? null
+                        : widget.controller.recoverCompletions,
+                    icon: const Icon(Icons.refresh),
+                    label: const Text('Check delivery status'),
+                  ),
+                ],
+              ),
             ),
           ),
         if (tasks.isEmpty)
           Planext4uStatePanel(
-            state: Planext4uViewState.empty,
-            title: effectiveView == _RiderTaskView.offers
-                ? 'No delivery offers'
-                : effectiveView == _RiderTaskView.active
-                ? 'No active jobs'
-                : 'No delivery history',
-            message: effectiveView == _RiderTaskView.offers
-                ? 'Time-bounded offers will appear while you are on duty.'
-                : effectiveView == _RiderTaskView.active
-                ? 'Accepted pickup and delivery work will appear here.'
-                : 'Completed and closed assignments will appear here.',
+            state: state.status == OperationsStatus.loading
+                ? Planext4uViewState.loading
+                : Planext4uViewState.empty,
+            emptyIcon: switch (effectiveView) {
+              _RiderTaskView.offers => Icons.sensors_outlined,
+              _RiderTaskView.active => Icons.route_outlined,
+              _RiderTaskView.history => Icons.history_rounded,
+            },
+            title: state.status == OperationsStatus.loading
+                ? 'Checking delivery tasks'
+                : switch (effectiveView) {
+                    _RiderTaskView.offers => 'No delivery offers',
+                    _RiderTaskView.active => 'No active jobs',
+                    _RiderTaskView.history => 'No delivery history',
+                  },
+            message: switch (effectiveView) {
+              _RiderTaskView.offers =>
+                onDuty
+                    ? 'Keep location sharing on to receive nearby offers.'
+                    : 'New offers appear here while you’re on duty.',
+              _RiderTaskView.active =>
+                'Accepted jobs show your pickup and drop-off stops.',
+              _RiderTaskView.history =>
+                'Completed and closed assignments will appear here.',
+            },
+            actionLabel: openDuty == null ? null : 'Go to duty',
+            onAction: openDuty,
           )
         else
           for (final task in tasks)
             _RiderTaskCard(
+              key: effectiveView == _RiderTaskView.offers
+                  ? ValueKey((widget.controller, task.id, task.revision))
+                  : null,
               controller: widget.controller,
               task: task,
               offer: effectiveView == _RiderTaskView.offers,
               historical: effectiveView == _RiderTaskView.history,
+              pickupPending: state.pendingPickupTaskIds.contains(task.id),
+              completionPending: state.pendingCompletionTaskIds.contains(
+                task.id,
+              ),
+              completionRetryable: state.retryableCompletionTaskIds.contains(
+                task.id,
+              ),
+              completionRecoveryReady: state.completionRecoveryReady,
               onNavigate: widget.onNavigate,
               onCapturePhoto: widget.onCapturePhoto,
               onCaptureSignature: widget.onCaptureSignature,
@@ -2329,44 +3928,59 @@ class _RiderOperationsViewState extends State<RiderOperationsView> {
   }
 
   Widget _emergency(RiderOperationsState state) {
+    final colors = Theme.of(context).colorScheme;
+    final strings = Planext4uLocalizations.of(context);
+    final copy = strings.emergency;
+    final submitting = state.status == OperationsStatus.submitting;
     final activeTask = state.tasks
         .where((task) => !task.isTerminal)
         .firstOrNull;
     final incident = state.emergencyIncident;
     final onDuty =
+        state.profile?.status == 'APPROVED' &&
         state.duty != null &&
         const {'ACTIVE', 'ONLINE'}.contains(state.duty!.status);
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        Text('Safety centre', style: Theme.of(context).textTheme.headlineSmall),
-        const SizedBox(height: Planext4uSpacing.x3),
-        const Planext4uStatePanel(
-          state: Planext4uViewState.empty,
-          title: 'Use local emergency services first',
-          message:
-              'If anyone is in immediate danger, contact the local emergency number. Planext4u responder activation depends on approved regional availability.',
+        Planext4uPageLead(
+          title: copy(EmergencyText.safetyCentre),
+          icon: Icons.health_and_safety_outlined,
         ),
         const SizedBox(height: Planext4uSpacing.x3),
+        const EmergencyServicesNotice(),
+        const SizedBox(height: Planext4uSpacing.x3),
         if (incident == null && !onDuty)
-          const Planext4uStatePanel(
+          Planext4uStatePanel(
             state: Planext4uViewState.permissionDenied,
-            title: 'Start duty to use rider SOS',
-            message:
-                'Rider emergency incidents require a verified active duty session.',
+            title: copy(EmergencyText.dutyNeeded),
+            message: copy(EmergencyText.dutyRequired),
+            actionLabel: state.profile == null
+                ? copy(EmergencyText.refresh)
+                : null,
+            onAction:
+                state.profile == null &&
+                    !submitting &&
+                    state.status != OperationsStatus.loading
+                ? widget.controller.load
+                : null,
           )
         else if (incident == null) ...[
           FilledButton.icon(
             key: const ValueKey('create-rider-emergency'),
+            style: FilledButton.styleFrom(
+              backgroundColor: colors.error,
+              foregroundColor: colors.onError,
+            ),
             onPressed: state.status == OperationsStatus.submitting
                 ? null
                 : _openEmergencyDialog,
             icon: const Icon(Icons.sos),
-            label: const Text('Request emergency assistance'),
+            label: Text(copy(EmergencyText.request)),
           ),
           const SizedBox(height: Planext4uSpacing.x2),
-          const Text(
-            'A fresh on-duty location and explicit consent are required. Emergency requests are never queued offline.',
+          Text(
+            copy(EmergencyText.riderRequirements),
             textAlign: TextAlign.center,
           ),
         ] else
@@ -2383,12 +3997,16 @@ class _RiderOperationsViewState extends State<RiderOperationsView> {
                       const SizedBox(width: Planext4uSpacing.x2),
                       Expanded(
                         child: Text(
-                          'Emergency incident active',
+                          copy(
+                            incident.status == 'RESOLVED'
+                                ? EmergencyText.resolved
+                                : EmergencyText.incidentActive,
+                          ),
                           style: Theme.of(context).textTheme.titleMedium,
                         ),
                       ),
                       Planext4uStatusPill(
-                        label: incident.status.replaceAll('_', ' '),
+                        label: strings.emergencyStatus(incident.status),
                         tone: incident.status == 'RESOLVED'
                             ? Planext4uStatusTone.neutral
                             : Planext4uStatusTone.danger,
@@ -2397,13 +4015,25 @@ class _RiderOperationsViewState extends State<RiderOperationsView> {
                   ),
                   const SizedBox(height: Planext4uSpacing.x2),
                   Text('Reference ${incident.id}'),
+                  if (incident.escalationLevel > 0)
+                    Text(
+                      copy(
+                        EmergencyText.escalation,
+                        value: '${incident.escalationLevel}',
+                      ),
+                    ),
                   Text(
-                    'Escalation level ${incident.escalationLevel} • response target ${TimeOfDay.fromDateTime(incident.slaDeadline.toLocal()).format(context)}',
+                    copy(
+                      EmergencyText.responseTarget,
+                      value: formatIndiaTime(context, incident.slaDeadline),
+                    ),
                   ),
                   Text(
-                    incident.assignedResponder.isEmpty
-                        ? 'Awaiting an approved responder. Continue to use local emergency services for immediate danger.'
-                        : 'A responder has been assigned.',
+                    copy(
+                      incident.assignedResponder.isEmpty
+                          ? EmergencyText.waitingResponder
+                          : EmergencyText.assignedResponder,
+                    ),
                   ),
                   const SizedBox(height: Planext4uSpacing.x3),
                   Wrap(
@@ -2412,28 +4042,34 @@ class _RiderOperationsViewState extends State<RiderOperationsView> {
                     children: [
                       OutlinedButton.icon(
                         key: const ValueKey('refresh-rider-emergency'),
-                        onPressed: widget.controller.refreshEmergencyIncident,
+                        onPressed: submitting
+                            ? null
+                            : widget.controller.refreshEmergencyIncident,
                         icon: const Icon(Icons.refresh),
-                        label: const Text('Refresh status'),
+                        label: Text(copy(EmergencyText.refresh)),
                       ),
                       if (incident.status != 'RESOLVED')
                         OutlinedButton.icon(
                           key: const ValueKey(
                             'toggle-rider-emergency-location',
                           ),
-                          onPressed: () =>
-                              widget.controller.setEmergencyLocationConsent(
-                                !incident.locationConsent,
-                              ),
+                          onPressed: submitting
+                              ? null
+                              : () => widget.controller
+                                    .setEmergencyLocationConsent(
+                                      !incident.locationConsent,
+                                    ),
                           icon: Icon(
                             incident.locationConsent
                                 ? Icons.location_off_outlined
                                 : Icons.my_location,
                           ),
                           label: Text(
-                            incident.locationConsent
-                                ? 'Stop location sharing'
-                                : 'Share current location',
+                            copy(
+                              incident.locationConsent
+                                  ? EmergencyText.stopSharing
+                                  : EmergencyText.consent,
+                            ),
                           ),
                         ),
                     ],
@@ -2448,14 +4084,14 @@ class _RiderOperationsViewState extends State<RiderOperationsView> {
             key: const ValueKey('rider-active-task-chat'),
             onPressed: () => _openTaskChat(activeTask),
             icon: const Icon(Icons.chat_bubble_outline),
-            label: const Text('Open active-task safe chat'),
+            label: const Text('Open delivery chat'),
           ),
         ],
         const ListTile(
           leading: Icon(Icons.shield_outlined),
           title: Text('Privacy protected'),
           subtitle: Text(
-            'Customer addresses are tokenized and chat contact details are redacted.',
+            'Delivery chat helps you contact the customer while protecting personal contact details.',
           ),
         ),
       ],
@@ -2463,56 +4099,66 @@ class _RiderOperationsViewState extends State<RiderOperationsView> {
   }
 
   Future<void> _openEmergencyDialog() async {
-    final description = TextEditingController(
-      text: 'Rider requested urgent safety assistance while on duty',
-    );
+    final owner = widget.controller;
+    final dutyId = owner.state.duty?.id;
+    if (dutyId == null) return;
+    final strings = Planext4uLocalizations.of(context);
+    final copy = strings.emergency;
+    var description = copy(EmergencyText.riderDefault);
     var category = 'SAFETY';
     var consent = false;
     final confirmed = await showDialog<bool>(
       context: context,
       builder: (context) => StatefulBuilder(
         builder: (context, setDialogState) => AlertDialog(
-          title: const Text('Request emergency assistance?'),
+          title: Text(copy(EmergencyText.confirmTitle)),
           content: SingleChildScrollView(
             child: Column(
               mainAxisSize: MainAxisSize.min,
               crossAxisAlignment: CrossAxisAlignment.stretch,
               children: [
-                const Text(
-                  'Use local emergency services first for immediate danger. Planext4u regional responder activation may be unavailable.',
-                ),
+                Text(copy(EmergencyText.publicGuidance)),
                 const SizedBox(height: Planext4uSpacing.x3),
                 DropdownButtonFormField<String>(
                   key: const ValueKey('rider-emergency-category'),
                   initialValue: category,
-                  decoration: const InputDecoration(labelText: 'Incident type'),
-                  items: const [
-                    DropdownMenuItem(
-                      value: 'SAFETY',
-                      child: Text('Safety concern'),
-                    ),
-                    DropdownMenuItem(
-                      value: 'ACCIDENT',
-                      child: Text('Accident'),
-                    ),
-                    DropdownMenuItem(value: 'MEDICAL', child: Text('Medical')),
-                    DropdownMenuItem(value: 'FIRE', child: Text('Fire')),
-                    DropdownMenuItem(value: 'OTHER', child: Text('Other')),
+                  isExpanded: true,
+                  decoration: InputDecoration(
+                    labelText: copy(EmergencyText.assistanceType),
+                  ),
+                  items: [
+                    for (final category in [
+                      'SAFETY',
+                      'ACCIDENT',
+                      'MEDICAL',
+                      'FIRE',
+                      'OTHER',
+                    ])
+                      DropdownMenuItem(
+                        value: category,
+                        child: Text(strings.emergencyCategory(category)),
+                      ),
                   ],
                   onChanged: (value) {
                     if (value != null) setDialogState(() => category = value);
                   },
                 ),
-                TextField(
+                const SizedBox(height: Planext4uSpacing.x3),
+                TextFormField(
                   key: const ValueKey('rider-emergency-description'),
-                  controller: description,
+                  initialValue: description,
                   maxLength: 2000,
                   minLines: 2,
                   maxLines: 4,
-                  decoration: const InputDecoration(
-                    labelText: 'What happened?',
+                  decoration: InputDecoration(
+                    labelText: copy(EmergencyText.description),
+                    errorText: isEmergencyDescriptionValid(description)
+                        ? null
+                        : copy(EmergencyText.descriptionInvalid),
+                    errorMaxLines: 5,
                   ),
-                  onChanged: (_) => setDialogState(() {}),
+                  onChanged: (value) =>
+                      setDialogState(() => description = value),
                 ),
                 CheckboxListTile(
                   key: const ValueKey('rider-emergency-consent'),
@@ -2520,10 +4166,8 @@ class _RiderOperationsViewState extends State<RiderOperationsView> {
                   value: consent,
                   onChanged: (value) =>
                       setDialogState(() => consent = value ?? false),
-                  title: const Text(
-                    'I consent to share my current precise location for this incident.',
-                  ),
-                  subtitle: const Text('Location sharing can be revoked.'),
+                  title: Text(copy(EmergencyText.consent)),
+                  subtitle: Text(copy(EmergencyText.locationUse)),
                 ),
               ],
             ),
@@ -2531,33 +4175,47 @@ class _RiderOperationsViewState extends State<RiderOperationsView> {
           actions: [
             TextButton(
               onPressed: () => Navigator.of(context).pop(false),
-              child: const Text('Cancel'),
+              child: Text(MaterialLocalizations.of(context).cancelButtonLabel),
             ),
             FilledButton(
               key: const ValueKey('confirm-rider-emergency'),
-              onPressed: consent && description.text.trim().length >= 5
+              onPressed: consent && isEmergencyDescriptionValid(description)
                   ? () => Navigator.of(context).pop(true)
                   : null,
-              child: const Text('Create SOS incident'),
+              child: Text(copy(EmergencyText.confirmAction)),
             ),
           ],
         ),
       ),
     );
-    if (confirmed == true) {
-      await widget.controller.createEmergencyIncident(
+    if (confirmed == true &&
+        mounted &&
+        identical(widget.controller, owner) &&
+        widget.destination.id == 'emergency' &&
+        owner.state.duty?.id == dutyId &&
+        ModalRoute.of(context)?.isCurrent != false) {
+      await owner.createEmergencyIncident(
         category: category,
-        description: description.text,
+        description: description,
         locationConsent: consent,
       );
     }
-    description.dispose();
   }
 
   Future<void> _openTaskChat(RiderTask task) async {
-    await widget.controller.openChat(task.orderId);
-    if (!mounted) return;
-    if (widget.controller.state.conversation == null) {
+    final owner = widget.controller;
+    if (task.shipmentId.isNotEmpty) {
+      await _showRiderShipmentChat(
+        context,
+        task,
+        owner,
+        () => mounted && identical(widget.controller, owner),
+      );
+      return;
+    }
+    await owner.openChat(task.orderId);
+    if (!mounted || !identical(widget.controller, owner)) return;
+    if (owner.state.conversation == null) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
           content: Text('Safe chat is unavailable for this task.'),
@@ -2567,14 +4225,16 @@ class _RiderOperationsViewState extends State<RiderOperationsView> {
     }
     await Navigator.of(context).push(
       MaterialPageRoute<void>(
-        builder: (_) => OrderChatScreen(controller: widget.controller),
+        builder: (_) => OrderChatScreen(controller: owner),
       ),
     );
   }
 
   Widget _profile(RiderOperationsState state) {
     final profile = state.profile;
-    if (profile == null) return _duty(state);
+    if (profile == null) {
+      return Column(children: [const FranchiseBankEntry(), _duty(state)]);
+    }
     final completed = state.tasks.where((task) => task.isTerminal).length;
     final active = state.tasks.length - completed;
     final availableEarnings = state.ledger.fold<int>(
@@ -2584,6 +4244,7 @@ class _RiderOperationsViewState extends State<RiderOperationsView> {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
+        const FranchiseBankEntry(),
         Align(
           child: CircleAvatar(
             radius: 36,
@@ -2658,7 +4319,7 @@ class _RiderOperationsViewState extends State<RiderOperationsView> {
           leading: const Icon(Icons.support_agent),
           title: const Text('Rider support'),
           subtitle: const Text(
-            'Tasks, POD, attendance, safety and payout help',
+            'Deliveries, proof of delivery, attendance, safety and payout help',
           ),
           onTap: widget.supportController == null
               ? null
@@ -2689,17 +4350,6 @@ class _RiderOperationsViewState extends State<RiderOperationsView> {
               context,
               widget.appearancePreferencesController!,
             ),
-          ),
-        if (widget.accountPrivacyController != null)
-          ListTile(
-            key: const ValueKey('rider-account-privacy'),
-            leading: const Icon(Icons.privacy_tip_outlined),
-            title: const Text('Account privacy'),
-            subtitle: const Text(
-              'Export your data or schedule account deletion',
-            ),
-            onTap: () =>
-                _openAccountPrivacy(context, widget.accountPrivacyController!),
           ),
         if (widget.sessionManagementController != null)
           ListTile(
@@ -2762,14 +4412,13 @@ Future<void> _openAppearancePreferences(
   ),
 );
 
-Future<void> _openAccountPrivacy(
-  BuildContext context,
-  AccountPrivacyController controller,
-) => Navigator.of(context).push(
-  MaterialPageRoute<void>(
-    builder: (_) => AccountPrivacyScreen(controller: controller),
-  ),
-);
+Widget _workspaceStateWithPrivacy(Widget panel, AccountPrivacyEntry? entry) =>
+    entry == null
+    ? panel
+    : ListView(
+        padding: const EdgeInsets.all(Planext4uSpacing.x4),
+        children: [entry, panel],
+      );
 
 final class _RiderTaskCard extends StatelessWidget {
   const _RiderTaskCard({
@@ -2777,63 +4426,170 @@ final class _RiderTaskCard extends StatelessWidget {
     required this.task,
     this.offer = false,
     this.historical = false,
+    this.pickupPending = false,
+    this.completionPending = false,
+    this.completionRetryable = false,
+    this.completionRecoveryReady = true,
     this.onNavigate,
     this.onCapturePhoto,
     this.onCaptureSignature,
+    super.key,
   });
   final RiderOperationsController controller;
   final RiderTask task;
   final bool offer;
   final bool historical;
+  final bool pickupPending;
+  final bool completionPending;
+  final bool completionRetryable;
+  final bool completionRecoveryReady;
   final RiderNavigationAction? onNavigate;
   final RiderEvidenceCapture? onCapturePhoto;
   final RiderSignatureEvidenceUpload? onCaptureSignature;
 
   @override
   Widget build(BuildContext context) {
-    final remaining = task.offerRemaining(DateTime.now()).inSeconds;
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    final duration = controller.offerRemaining(task);
+    final seconds = (duration.inMicroseconds / Duration.microsecondsPerSecond)
+        .ceil();
     return Card(
       child: Padding(
-        padding: const EdgeInsets.all(Planext4uSpacing.x3),
+        padding: const EdgeInsets.all(Planext4uSpacing.x4),
         child: Column(
           crossAxisAlignment: CrossAxisAlignment.stretch,
           children: [
             ListTile(
               contentPadding: EdgeInsets.zero,
-              leading: Icon(
+              leading: Planext4uIconTile(
                 offer ? Icons.timer_outlined : Icons.route_outlined,
+                size: 36,
               ),
               title: Text(
-                '${task.orderType} • ${task.status.replaceAll('_', ' ')}',
+                '${_operationStatus(task.orderType)} · ${_operationStatus(task.status)}',
               ),
-              subtitle: Text(
-                '${task.pickupLabel} → ${task.dropoffLabel}\n'
-                '${(task.distanceMeters / 1000).toStringAsFixed(1)} km • ${task.earning.display()}',
+              subtitle: Wrap(
+                spacing: Planext4uSpacing.x2,
+                crossAxisAlignment: WrapCrossAlignment.center,
+                children: [
+                  Text(
+                    task.earning.display(),
+                    style: theme.textTheme.titleMedium?.copyWith(
+                      color: colors.primary,
+                      fontFeatures: Planext4uTextStyles.identifier.fontFeatures,
+                    ),
+                  ),
+                  Text('${(task.distanceMeters / 1000).toStringAsFixed(1)} km'),
+                ],
               ),
-              isThreeLine: true,
-              trailing: offer
+              trailing: offer && seconds > 0
                   ? Semantics(
-                      label: '$remaining seconds remaining',
-                      child: Text('${remaining}s'),
+                      label: seconds == 1
+                          ? '1 second remaining'
+                          : '$seconds seconds remaining',
+                      excludeSemantics: true,
+                      child: Planext4uStatusPill(
+                        label: '${seconds}s',
+                        tone: seconds <= 10
+                            ? Planext4uStatusTone.warning
+                            : Planext4uStatusTone.info,
+                      ),
                     )
                   : null,
             ),
+            DecoratedBox(
+              decoration: BoxDecoration(
+                color: colors.surfaceContainerLow,
+                borderRadius: BorderRadius.circular(Planext4uRadii.control),
+              ),
+              child: Padding(
+                padding: const EdgeInsets.symmetric(
+                  horizontal: Planext4uSpacing.x3,
+                  vertical: Planext4uSpacing.x1,
+                ),
+                child: Column(
+                  children: [
+                    _RiderRouteStop(
+                      icon: Icons.storefront_outlined,
+                      label: 'Pickup',
+                      value: task.pickupLabel,
+                      active:
+                          !offer &&
+                          task.allowedActions.contains('NAVIGATE_PICKUP'),
+                    ),
+                    const Divider(height: 1),
+                    _RiderRouteStop(
+                      icon: Icons.location_on_outlined,
+                      label: 'Drop-off',
+                      value: task.dropoffLabel,
+                      active:
+                          !offer &&
+                          task.allowedActions.contains('NAVIGATE_DROPOFF'),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            const SizedBox(height: Planext4uSpacing.x2),
+            if (offer && seconds == 0)
+              const Padding(
+                padding: EdgeInsets.only(bottom: Planext4uSpacing.x2),
+                child: Text('Offer expired'),
+              ),
+            if (pickupPending && !offer && !historical)
+              Padding(
+                padding: const EdgeInsets.only(bottom: Planext4uSpacing.x2),
+                child: Semantics(
+                  container: true,
+                  child: Text(
+                    Planext4uLocalizations.of(context).riderPickupPending,
+                    style: Theme.of(context).textTheme.labelLarge,
+                  ),
+                ),
+              ),
+            if (completionPending && !historical)
+              Padding(
+                padding: const EdgeInsets.only(bottom: Planext4uSpacing.x2),
+                child: Text(
+                  completionRetryable
+                      ? 'Evidence can be re-entered for this delivery.'
+                      : 'Awaiting confirmation for this delivery.',
+                ),
+              ),
+            if ((task.codAmount?.amountMinor ?? 0) > 0 &&
+                !historical &&
+                !completionPending)
+              Padding(
+                padding: const EdgeInsets.only(bottom: Planext4uSpacing.x2),
+                child: ListTile(
+                  shape: RoundedRectangleBorder(
+                    borderRadius: BorderRadius.circular(Planext4uRadii.control),
+                  ),
+                  tileColor: Theme.of(context).colorScheme.tertiaryContainer,
+                  leading: const Icon(Icons.payments_outlined),
+                  title: Text('Cash to collect: ${task.codAmount!.display()}'),
+                ),
+              ),
             if (offer)
               Wrap(
                 spacing: Planext4uSpacing.x2,
                 runSpacing: Planext4uSpacing.x2,
                 children: [
-                  FilledButton(
-                    key: ValueKey('accept-${task.id}'),
-                    onPressed: remaining > 0
-                        ? () => controller.accept(task)
-                        : null,
-                    child: const Text('Accept delivery'),
-                  ),
+                  if (task.allowedActions.contains('ACCEPT'))
+                    FilledButton(
+                      key: ValueKey('accept-${task.id}'),
+                      onPressed: controller.canRespondToOffer(task, 'ACCEPT')
+                          ? () => controller.accept(task)
+                          : null,
+                      child: const Text('Accept delivery'),
+                    ),
                   if (task.allowedActions.contains('DECLINE'))
                     OutlinedButton(
                       key: ValueKey('decline-${task.id}'),
-                      onPressed: remaining > 0 ? () => _decline(context) : null,
+                      onPressed: controller.canRespondToOffer(task, 'DECLINE')
+                          ? () => _decline(context)
+                          : null,
                       child: const Text('Decline'),
                     ),
                 ],
@@ -2842,23 +4598,30 @@ final class _RiderTaskCard extends StatelessWidget {
               Wrap(
                 spacing: Planext4uSpacing.x2,
                 children: [
-                  if (task.allowedActions.contains('NAVIGATE_PICKUP'))
+                  if (task.allowedActions.contains('NAVIGATE_PICKUP') ||
+                      task.allowedActions.contains('NAVIGATE_DROPOFF'))
                     OutlinedButton.icon(
                       onPressed: () => _navigate(context),
                       icon: const Icon(Icons.navigation_outlined),
                       label: const Text('Navigate'),
                     ),
-                  if (task.allowedActions.contains('MARK_PICKED_UP'))
+                  if (task.allowedActions.contains('MARK_PICKED_UP') &&
+                      !pickupPending)
                     FilledButton(
                       key: ValueKey('pickup-${task.id}'),
                       onPressed: () => controller.pickup(task),
                       child: const Text('Picked up'),
                     ),
-                  if (task.allowedActions.contains('COMPLETE'))
+                  if (task.canCompleteDelivery &&
+                      !pickupPending &&
+                      completionRecoveryReady &&
+                      (!completionPending || completionRetryable))
                     FilledButton(
                       key: ValueKey('complete-${task.id}'),
                       onPressed: () => _complete(context),
-                      child: const Text('Capture POD'),
+                      child: Text(
+                        completionPending ? 'Re-enter evidence' : 'Capture POD',
+                      ),
                     ),
                   OutlinedButton.icon(
                     onPressed: () => _chat(context),
@@ -2910,7 +4673,7 @@ final class _RiderTaskCard extends StatelessWidget {
           ScaffoldMessenger.of(context).showSnackBar(
             const SnackBar(
               content: Text(
-                'Navigation provider is unavailable. Showing the safe task summary.',
+                'Navigation is unavailable right now. Your delivery details are still available.',
               ),
             ),
           );
@@ -2924,6 +4687,7 @@ final class _RiderTaskCard extends StatelessWidget {
   }
 
   Future<void> _decline(BuildContext context) async {
+    if (!controller.canRespondToOffer(task, 'DECLINE')) return;
     final note = TextEditingController();
     var reason = RiderOfferDeclineReason.tooFar;
     final confirmed = await showDialog<bool>(
@@ -2983,7 +4747,9 @@ final class _RiderTaskCard extends StatelessWidget {
         },
       ),
     );
-    if (confirmed == true) {
+    if (confirmed == true &&
+        context.mounted &&
+        controller.canRespondToOffer(task, 'DECLINE')) {
       await controller.decline(task, reason: reason, note: note.text);
     }
     note.dispose();
@@ -2996,17 +4762,28 @@ final class _RiderTaskCard extends StatelessWidget {
     String photoAssetId = '';
     String signatureAssetId = '';
     String? captureMessage;
+    bool photoChecking = false;
+    bool photoPending = false;
+    bool attemptedPhoto = false;
     bool signatureUploading = false;
+    bool cashCollected = false;
+    final cashRequired = (task.codAmount?.amountMinor ?? 0) > 0;
     final requiresOtp = task.requiredEvidence.contains('OTP');
     final requiresPhoto = task.requiredEvidence.contains('PHOTO');
     final requiresSignature = task.requiredEvidence.contains('SIGNATURE');
-    final accepted = await showDialog<bool>(
+    final savedPhoto = requiresPhoto
+        ? controller.photoJournal?.read(task.id)
+        : null;
+    final dialog = DialogRoute<bool>(
       context: context,
       builder: (context) => StatefulBuilder(
         builder: (context, setDialogState) {
           final otpValid =
               !requiresOtp || RegExp(r'^\d{4,8}$').hasMatch(otp.text);
           final ready =
+              !photoChecking &&
+              !photoPending &&
+              (!cashRequired || cashCollected) &&
               otpValid &&
               (!requiresPhoto || photoAssetId.isNotEmpty) &&
               (!requiresSignature || signatureAssetId.isNotEmpty);
@@ -3018,8 +4795,32 @@ final class _RiderTaskCard extends StatelessWidget {
                 crossAxisAlignment: CrossAxisAlignment.stretch,
                 children: [
                   Text(
-                    'Required by server: ${task.requiredEvidence.join(', ')}',
+                    'Required for this delivery: ${task.requiredEvidence.join(', ')}',
                   ),
+                  if (cashRequired) ...[
+                    const SizedBox(height: Planext4uSpacing.x3),
+                    Text(
+                      completionPending
+                          ? 'Cash for this shipment: ${task.codAmount!.display()}'
+                          : 'Cash to collect: ${task.codAmount!.display()}',
+                      style: Theme.of(context).textTheme.titleMedium,
+                    ),
+                    if (completionPending)
+                      const Text(
+                        'If you already received the cash, confirm it below without collecting it again.',
+                      ),
+                    CheckboxListTile(
+                      key: const ValueKey('delivery-cash-collected'),
+                      contentPadding: EdgeInsets.zero,
+                      title: Text(
+                        'I received ${task.codAmount!.display()} in cash for this shipment.',
+                      ),
+                      value: cashCollected,
+                      onChanged: (value) =>
+                          setDialogState(() => cashCollected = value == true),
+                      controlAffinity: ListTileControlAffinity.leading,
+                    ),
+                  ],
                   if (requiresOtp) ...[
                     const SizedBox(height: Planext4uSpacing.x3),
                     TextField(
@@ -3031,7 +4832,8 @@ final class _RiderTaskCard extends StatelessWidget {
                       onChanged: (_) => setDialogState(() {}),
                       decoration: const InputDecoration(
                         labelText: 'Customer delivery code',
-                        helperText: 'Enter the 4–8 digit server-issued code.',
+                        helperText:
+                            'Enter the customer’s 4–8 digit delivery code.',
                       ),
                     ),
                   ],
@@ -3039,13 +4841,18 @@ final class _RiderTaskCard extends StatelessWidget {
                     const SizedBox(height: Planext4uSpacing.x3),
                     OutlinedButton.icon(
                       key: const ValueKey('capture-pod-photo'),
-                      onPressed: onCapturePhoto == null
+                      onPressed: onCapturePhoto == null || photoChecking
                           ? null
                           : () async {
+                              setDialogState(() {
+                                photoChecking = true;
+                                attemptedPhoto = true;
+                              });
                               try {
                                 final value = await onCapturePhoto!(task);
                                 if (!context.mounted) return;
                                 setDialogState(() {
+                                  photoPending = false;
                                   if (value?.isNotEmpty == true) {
                                     photoAssetId = value!;
                                     captureMessage =
@@ -3054,28 +4861,57 @@ final class _RiderTaskCard extends StatelessWidget {
                                     captureMessage = 'Photo capture cancelled.';
                                   }
                                 });
+                              } on PrivateMediaProcessingPending {
+                                if (!context.mounted) return;
+                                setDialogState(() {
+                                  photoPending = true;
+                                  captureMessage =
+                                      'Your photo is being checked. Check its status before submitting.';
+                                });
+                              } on PrivateMediaUnavailable {
+                                if (!context.mounted) return;
+                                setDialogState(() {
+                                  photoPending = false;
+                                  photoAssetId = '';
+                                  captureMessage =
+                                      'The photo was rejected or expired. Capture a new photo.';
+                                });
                               } catch (_) {
                                 if (!context.mounted) return;
                                 setDialogState(() {
                                   captureMessage =
-                                      'The private photo provider is unavailable.';
+                                      'Photo capture is unavailable right now. Please try again later.';
                                 });
+                              } finally {
+                                if (context.mounted) {
+                                  setDialogState(() => photoChecking = false);
+                                }
                               }
                             },
-                      icon: Icon(
-                        photoAssetId.isEmpty
-                            ? Icons.add_a_photo_outlined
-                            : Icons.check_circle_outline,
-                      ),
-                      label: Text(
-                        photoAssetId.isEmpty
-                            ? 'Capture private photo'
-                            : 'Photo captured',
+                      icon: photoChecking
+                          ? const SizedBox.square(
+                              dimension: 18,
+                              child: CircularProgressIndicator(strokeWidth: 2),
+                            )
+                          : Icon(
+                              photoAssetId.isEmpty
+                                  ? Icons.add_a_photo_outlined
+                                  : Icons.check_circle_outline,
+                            ),
+                      label: FutureBuilder<String?>(
+                        future: savedPhoto,
+                        builder: (context, snapshot) => Text(
+                          photoPending || (!attemptedPhoto && snapshot.hasData)
+                              ? 'Check photo status'
+                              : photoAssetId.isEmpty
+                              ? 'Capture private photo'
+                              : 'Photo captured',
+                        ),
                       ),
                     ),
                     if (onCapturePhoto == null)
                       const Text(
-                        'Photo capture becomes available after the private media provider is configured.',
+                        'Photo capture is unavailable right now. Contact support if you need help completing this delivery.',
                       ),
                   ],
                   if (requiresSignature) ...[
@@ -3181,7 +5017,7 @@ final class _RiderTaskCard extends StatelessWidget {
                                 if (!context.mounted) return;
                                 setDialogState(() {
                                   captureMessage =
-                                      'The private signature provider is unavailable.';
+                                      'Signature capture is unavailable right now. Please try again later.';
                                 });
                               } finally {
                                 if (context.mounted) {
@@ -3209,7 +5045,7 @@ final class _RiderTaskCard extends StatelessWidget {
                     ),
                     if (onCaptureSignature == null)
                       const Text(
-                        'Signature capture becomes available after the evidence provider is configured.',
+                        'Signature capture is unavailable right now. Contact support if you need help completing this delivery.',
                       ),
                   ],
                   if (captureMessage != null) ...[
@@ -3218,7 +5054,7 @@ final class _RiderTaskCard extends StatelessWidget {
                   ],
                   const SizedBox(height: Planext4uSpacing.x3),
                   const Text(
-                    'Evidence is private, blurred where required, and immutable after server acceptance.',
+                    'Delivery evidence stays private and cannot be changed once submitted.',
                   ),
                 ],
               ),
@@ -3238,15 +5074,26 @@ final class _RiderTaskCard extends StatelessWidget {
         },
       ),
     );
-    if (accepted == true) {
-      await controller.complete(
-        task,
-        otp: otp.text,
-        blurredPhotoAssetId: photoAssetId,
-        signatureAssetId: signatureAssetId,
-      );
+    final accepted = await Navigator.of(
+      context,
+      rootNavigator: true,
+    ).push<bool>(dialog);
+    try {
+      if (accepted == true) {
+        await controller.complete(
+          task,
+          otp: otp.text,
+          blurredPhotoAssetId: photoAssetId,
+          signatureAssetId: signatureAssetId,
+          cashCollected: cashCollected,
+        );
+      }
+    } finally {
+      // A popped dialog can still rebuild its text field during the exit
+      // animation. Keep its controller alive until the route is removed.
+      await dialog.completed;
+      otp.dispose();
     }
-    otp.dispose();
   }
 
   Future<Uint8List> _signaturePng(
@@ -3278,6 +5125,15 @@ final class _RiderTaskCard extends StatelessWidget {
   }
 
   Future<void> _chat(BuildContext context) async {
+    if (task.shipmentId.isNotEmpty) {
+      await _showRiderShipmentChat(
+        context,
+        task,
+        controller,
+        () => context.mounted,
+      );
+      return;
+    }
     await controller.openChat(task.orderId);
     if (!context.mounted) return;
     await Navigator.of(context).push(
@@ -3287,6 +5143,26 @@ final class _RiderTaskCard extends StatelessWidget {
     );
   }
 }
+
+Future<void> _showRiderShipmentChat(
+  BuildContext context,
+  RiderTask task,
+  RiderOperationsController owner,
+  bool Function() routeActive,
+) => Navigator.of(context).push<void>(
+  MaterialPageRoute(
+    builder: (_) => ShipmentConversationScreen(
+      orderId: task.orderId,
+      shipmentId: task.shipmentId,
+      scope: owner,
+      isScopeActive: () => routeActive() && owner.shipmentChatAvailable,
+      messageFieldKey: const ValueKey('chat-message'),
+      load: () => owner.shipmentConversation(task.orderId, task.shipmentId),
+      send: (conversation, body, key) =>
+          owner.sendShipmentMessage(conversation, body, idempotencyKey: key),
+    ),
+  ),
+);
 
 final class _PodSignaturePainter extends CustomPainter {
   const _PodSignaturePainter(this.strokes);
@@ -3340,9 +5216,9 @@ final class RiderNavigationView extends StatelessWidget {
           const SizedBox(height: Planext4uSpacing.x4),
           const Planext4uStatePanel(
             state: Planext4uViewState.empty,
-            title: 'Turn-by-turn provider not configured',
+            title: 'Turn-by-turn directions unavailable',
             message:
-                'The safe task summary remains available. External navigation is enabled only through the environment-owned maps provider.',
+                'You can still review your delivery details. Turn-by-turn directions are unavailable right now.',
           ),
           const SizedBox(height: Planext4uSpacing.x4),
           FilledButton.icon(
@@ -3367,7 +5243,6 @@ final class _RiderRouteOverview extends StatelessWidget {
         'Route from ${task.pickupLabel} to ${task.dropoffLabel}, ${(task.distanceMeters / 1000).toStringAsFixed(1)} kilometres',
     child: Planext4uSectionCard(
       title: 'Route overview',
-      subtitle: 'Customer coordinates remain hidden from visible copy.',
       child: Column(
         children: [
           _RiderRouteStop(
@@ -3415,11 +5290,12 @@ final class _RiderRouteStop extends StatelessWidget {
   @override
   Widget build(BuildContext context) => ListTile(
     contentPadding: EdgeInsets.zero,
-    leading: CircleAvatar(
-      backgroundColor: active
+    leading: Planext4uIconTile(
+      icon,
+      size: 36,
+      background: active
           ? Theme.of(context).colorScheme.primaryContainer
-          : Theme.of(context).colorScheme.surfaceContainerHighest,
-      child: Icon(icon),
+          : Theme.of(context).colorScheme.surfaceContainerLow,
     ),
     title: Text(label),
     subtitle: Text(value),
@@ -3531,8 +5407,13 @@ class _OrderChatScreenState extends State<OrderChatScreen> {
                     tooltip: 'Send message',
                     onPressed: available
                         ? () async {
-                            await widget.controller.sendMessage(_message.text);
-                            _message.clear();
+                            final body = _message.text;
+                            final sent = await widget.controller.sendMessage(
+                              body,
+                            );
+                            if (sent && mounted && _message.text == body) {
+                              _message.clear();
+                            }
                           }
                         : null,
                     icon: const Icon(Icons.send),
@@ -3559,6 +5440,7 @@ final class _SettlementView extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
+    final available = availablePayoutEntries(ledger, payouts);
     final net = ledger.fold<int>(
       0,
       (total, entry) => total + entry.net.amountMinor,
@@ -3571,23 +5453,26 @@ final class _SettlementView extends StatelessWidget {
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
-        Text(
-          'Earnings and settlements',
-          style: Theme.of(context).textTheme.headlineSmall,
-        ),
-        const SizedBox(height: Planext4uSpacing.x3),
-        Card(
-          child: ListTile(
-            leading: const Icon(Icons.account_balance_wallet_outlined),
-            title: Text(display),
-            subtitle: const Text('Immutable net ledger balance'),
+        if (ledger.isNotEmpty) ...[
+          Planext4uSummaryHeader(
+            title: display,
+            label: 'Total recorded earnings',
+            icon: Icons.account_balance_wallet_outlined,
           ),
-        ),
+          const SizedBox(height: Planext4uSpacing.x3),
+          FilledButton(
+            key: const ValueKey('request-payout'),
+            onPressed: available.isEmpty ? null : onRequestPayout,
+            child: const Text('Request available payout'),
+          ),
+          const SizedBox(height: Planext4uSpacing.x5),
+          const Planext4uSectionHeader(title: 'Earnings history'),
+        ],
         for (final entry in ledger)
           ExpansionTile(
             title: Text('${entry.kind} • ${entry.net.display()}'),
             subtitle: Text(
-              '${entry.referenceId} • ${entry.calculationVersion}',
+              '${entry.referenceId} • ${_settlementAvailability(entry.payoutState)}',
             ),
             children: [
               ListTile(
@@ -3608,20 +5493,23 @@ final class _SettlementView extends StatelessWidget {
               ),
             ],
           ),
-        if (ledger.isNotEmpty)
-          FilledButton(
-            key: const ValueKey('request-payout'),
-            onPressed: onRequestPayout,
-            child: const Text('Request available payout'),
-          ),
-        const SizedBox(height: Planext4uSpacing.x4),
-        Text('Payout status', style: Theme.of(context).textTheme.titleMedium),
+        if (payouts.isNotEmpty) ...[
+          const SizedBox(height: Planext4uSpacing.x4),
+          const Planext4uSectionHeader(title: 'Payout status'),
+        ],
         for (final payout in payouts)
           ListTile(
             leading: const Icon(Icons.payments_outlined),
             title: Text(payout.amount.display()),
             subtitle: Text(
-              '${payout.status.replaceAll('_', ' ')} • attempt ${payout.attemptCount}',
+              payout.requiresReconciliation
+                  ? '${payout.displayStatus.replaceAll('_', ' ')} • Bank confirmation needs review'
+                  : payout.isVerifiedPaid
+                  ? 'Paid • Confirmed by the bank'
+                  : payout.displayStatus == 'UNKNOWN' ||
+                        payout.displayStatus == 'DISPATCHING'
+                  ? 'Awaiting bank confirmation'
+                  : payout.displayStatus.replaceAll('_', ' '),
             ),
           ),
         if (ledger.isEmpty && payouts.isEmpty)
@@ -3635,3 +5523,17 @@ final class _SettlementView extends StatelessWidget {
     );
   }
 }
+
+String _settlementAvailability(String state) => switch (state) {
+  'AVAILABLE' => 'Available to request',
+  'COOLING' => 'Available after the cooling period',
+  'RESERVED' => 'Included in a payout request',
+  'PAID' => 'Included in a payout',
+  'ACCOUNT_NOT_VERIFIED' => 'Verify your payout account',
+  'UNAVAILABLE' => 'Payouts temporarily unavailable',
+  _ => 'Earnings verification required',
+};
+
+bool _bankProviderAvailable(Object? provider) =>
+    provider != null &&
+    (provider is! OnboardingBankCapability || provider.bankProviderAvailable);

@@ -4,19 +4,26 @@ import 'package:flutter/material.dart';
 import 'package:planext4u_design_system/planext4u_design_system.dart';
 
 import 'catalog.dart';
+import 'catalog_location_widgets.dart';
+import 'customer_advertising.dart';
 import 'commerce.dart';
 import 'marketplace.dart';
 import 'localization.dart';
+import 'storefront_cards.dart';
 
 final class MarketplaceExploreScreen extends StatefulWidget {
   const MarketplaceExploreScreen({
     required this.controller,
     required this.onItemSelected,
+    this.advertisementBuilder,
+    this.autofocusSearch = false,
     super.key,
   });
 
+  final CustomerAdvertisementBuilder? advertisementBuilder;
   final MarketplaceController controller;
   final ValueChanged<String> onItemSelected;
+  final bool autofocusSearch;
 
   @override
   State<MarketplaceExploreScreen> createState() =>
@@ -34,6 +41,7 @@ final class _MarketplaceExploreScreenState
   void initState() {
     super.initState();
     widget.controller.addListener(_changed);
+    _search.text = widget.controller.state.query;
     _searchFocus.addListener(_focusChanged);
     if (widget.controller.state.status == MarketplaceStatus.idle) {
       widget.controller.discover();
@@ -46,6 +54,7 @@ final class _MarketplaceExploreScreenState
     if (oldWidget.controller != widget.controller) {
       oldWidget.controller.removeListener(_changed);
       widget.controller.addListener(_changed);
+      _search.text = widget.controller.state.query;
     }
   }
 
@@ -90,61 +99,85 @@ final class _MarketplaceExploreScreenState
   Widget build(BuildContext context) {
     final state = widget.controller.state;
     final strings = Planext4uLocalizations.of(context);
-    return Column(
-      children: [
-        Padding(
-          padding: const EdgeInsets.all(Planext4uSpacing.x4),
-          child: SearchBar(
-            controller: _search,
-            focusNode: _searchFocus,
-            hintText: strings.searchLocal,
-            leading: const Icon(Icons.search),
-            trailing: [
-              IconButton(
-                tooltip: 'Clear search',
-                onPressed: () {
-                  _search.clear();
-                  _submit('');
-                },
-                icon: const Icon(Icons.close),
-              ),
-            ],
-            onChanged: _suggest,
-            onSubmitted: _submit,
-          ),
-        ),
-        if (_showSuggestions) _suggestions(state),
-        if (state.categories.isNotEmpty)
-          SizedBox(
-            height: 48,
-            child: ListView(
-              padding: const EdgeInsets.symmetric(
-                horizontal: Planext4uSpacing.x4,
-              ),
-              scrollDirection: Axis.horizontal,
+    final locations = widget.controller.locations;
+    final colors = Theme.of(context).colorScheme;
+    return Planext4uReadingPane(
+      maxWidth: 1060,
+      child: NestedScrollView(
+        headerSliverBuilder: (context, innerBoxIsScrolled) => [
+          SliverToBoxAdapter(
+            child: Column(
               children: [
-                ChoiceChip(
-                  label: Text(strings.allCategories),
-                  selected: state.selectedCategoryId == null,
-                  onSelected: (_) => widget.controller.selectCategory(null),
-                ),
-                const SizedBox(width: Planext4uSpacing.x2),
-                for (final category in state.categories) ...[
-                  ChoiceChip(
-                    label: Text(category.name),
-                    selected: state.selectedCategoryId == category.id,
-                    onSelected: (_) =>
-                        widget.controller.selectCategory(category.id),
+                if (locations != null &&
+                    (locations.scope.requiresLocation || locations.failed))
+                  CatalogLocationControl(controller: locations),
+                Padding(
+                  padding: const EdgeInsets.all(Planext4uSpacing.x4),
+                  child: SearchBar(
+                    key: const ValueKey('marketplace-search-field'),
+                    controller: _search,
+                    focusNode: _searchFocus,
+                    autoFocus: widget.autofocusSearch,
+                    hintText: strings.searchLocal,
+                    leading: Icon(Icons.search_rounded, color: colors.primary),
+                    trailing: [
+                      ValueListenableBuilder(
+                        valueListenable: _search,
+                        builder: (context, entry, _) => entry.text.isEmpty
+                            ? const SizedBox.shrink()
+                            : IconButton(
+                                tooltip: 'Clear search',
+                                onPressed: () {
+                                  _search.clear();
+                                  _submit('');
+                                },
+                                icon: const Icon(Icons.close_rounded),
+                              ),
+                      ),
+                    ],
+                    onChanged: _suggest,
+                    onSubmitted: _submit,
                   ),
-                  const SizedBox(width: Planext4uSpacing.x2),
-                ],
+                ),
+                if (_showSuggestions) _suggestions(state),
+                if (state.categories.isNotEmpty)
+                  SizedBox(
+                    height: MediaQuery.textScalerOf(context).scale(1) >= 1.6
+                        ? 60
+                        : 48,
+                    child: ListView(
+                      padding: const EdgeInsets.symmetric(
+                        horizontal: Planext4uSpacing.x4,
+                      ),
+                      scrollDirection: Axis.horizontal,
+                      children: [
+                        ChoiceChip(
+                          label: Text(strings.allCategories),
+                          selected: state.selectedCategoryId == null,
+                          onSelected: (_) =>
+                              widget.controller.selectCategory(null),
+                        ),
+                        const SizedBox(width: Planext4uSpacing.x2),
+                        for (final category in state.categories) ...[
+                          ChoiceChip(
+                            label: Text(category.name),
+                            selected: state.selectedCategoryId == category.id,
+                            onSelected: (_) =>
+                                widget.controller.selectCategory(category.id),
+                          ),
+                          const SizedBox(width: Planext4uSpacing.x2),
+                        ],
+                      ],
+                    ),
+                  ),
+                if (state.categories.isNotEmpty)
+                  const SizedBox(height: Planext4uSpacing.x2),
               ],
             ),
           ),
-        if (state.categories.isNotEmpty)
-          const SizedBox(height: Planext4uSpacing.x2),
-        Expanded(child: _results(state)),
-      ],
+        ],
+        body: _results(state),
+      ),
     );
   }
 
@@ -240,58 +273,72 @@ final class _MarketplaceExploreScreenState
         actionLabel: 'Browse all',
         onAction: () {
           _search.clear();
-          widget.controller.discover();
+          widget.controller.selectCategory(null, query: '');
         },
       );
     }
+    final selectedCategory = state.categories
+        .where((category) => category.id == state.selectedCategoryId)
+        .firstOrNull;
+    final searchSummary = [
+      if (state.query.trim().isNotEmpty) '“${state.query.trim()}”',
+      if (selectedCategory != null) selectedCategory.name,
+    ].join(' · ');
     return RefreshIndicator(
       onRefresh: () => widget.controller.discover(state.query),
-      child: ListView.separated(
-        padding: const EdgeInsets.fromLTRB(
-          Planext4uSpacing.x4,
-          0,
-          Planext4uSpacing.x4,
-          Planext4uSpacing.x6,
-        ),
-        itemCount: state.results.length + (state.hasMore ? 1 : 0),
-        separatorBuilder: (_, _) => const SizedBox(height: Planext4uSpacing.x3),
-        itemBuilder: (context, index) {
-          if (index == state.results.length) {
-            return Center(
-              child: state.loadingMore
-                  ? const CircularProgressIndicator()
-                  : OutlinedButton.icon(
-                      onPressed: widget.controller.loadMore,
-                      icon: const Icon(Icons.expand_more),
-                      label: const Text('Load more'),
-                    ),
-            );
-          }
-          final item = state.results[index];
-          return Card(
-            clipBehavior: Clip.antiAlias,
-            child: ListTile(
-              minVerticalPadding: Planext4uSpacing.x3,
-              leading: const SizedBox.square(
-                dimension: 56,
-                child: DecoratedBox(
-                  decoration: BoxDecoration(color: Color(0xFFE3F4F1)),
-                  child: Icon(Icons.shopping_bag_outlined),
+      child: CustomScrollView(
+        key: const PageStorageKey('shop-results'),
+        physics: const AlwaysScrollableScrollPhysics(),
+        slivers: [
+          SliverPadding(
+            padding: const EdgeInsets.fromLTRB(16, 8, 16, 8),
+            sliver: SliverToBoxAdapter(
+              child: Planext4uSectionHeader(
+                title: state.query.trim().isEmpty
+                    ? 'Nearby products'
+                    : 'Search results',
+                subtitle: searchSummary.isEmpty ? null : searchSummary,
+              ),
+            ),
+          ),
+          if (widget.advertisementBuilder case final advertisement?)
+            SliverPadding(
+              padding: const EdgeInsets.symmetric(
+                horizontal: Planext4uSpacing.x4,
+              ),
+              sliver: SliverToBoxAdapter(
+                child: advertisement(
+                  context,
+                  CustomerAdvertisingPlacement.catalog,
                 ),
               ),
-              title: Text(item.name),
-              subtitle: Text(
-                '${item.sellerName ?? item.summary}\n${item.price.display()}',
-              ),
-              isThreeLine: true,
-              trailing: const Icon(Icons.chevron_right),
-              enabled: item.available,
-              onTap: item.available
-                  ? () => widget.onItemSelected(item.id)
-                  : null,
             ),
-          );
-        },
+          SliverPadding(
+            padding: const EdgeInsets.fromLTRB(16, 4, 16, 8),
+            sliver: StorefrontProductGrid(
+              items: state.results,
+              buildCard: (item) => StorefrontProductCard(
+                item: item,
+                onOpen: () => widget.onItemSelected(item.id),
+              ),
+            ),
+          ),
+          if (state.hasMore)
+            SliverToBoxAdapter(
+              child: Padding(
+                padding: const EdgeInsets.only(bottom: Planext4uSpacing.x6),
+                child: Center(
+                  child: state.loadingMore
+                      ? const CircularProgressIndicator()
+                      : OutlinedButton.icon(
+                          onPressed: widget.controller.loadMore,
+                          icon: const Icon(Icons.expand_more),
+                          label: const Text('Load more'),
+                        ),
+                ),
+              ),
+            ),
+        ],
       ),
     );
   }
@@ -317,6 +364,7 @@ final class ProductDetailScreen extends StatefulWidget {
 
 final class _ProductDetailScreenState extends State<ProductDetailScreen> {
   String? _variantId;
+  var _section = _ProductSection.description;
 
   @override
   void initState() {
@@ -326,6 +374,26 @@ final class _ProductDetailScreenState extends State<ProductDetailScreen> {
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) widget.marketplace.openItem(widget.itemId);
     });
+  }
+
+  @override
+  void didUpdateWidget(ProductDetailScreen oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    if (!identical(oldWidget.marketplace, widget.marketplace)) {
+      oldWidget.marketplace.removeListener(_changed);
+      widget.marketplace.addListener(_changed);
+    }
+    if (!identical(oldWidget.cart, widget.cart)) {
+      oldWidget.cart.removeListener(_changed);
+      widget.cart.addListener(_changed);
+    }
+    if (!identical(oldWidget.marketplace, widget.marketplace) ||
+        oldWidget.itemId != widget.itemId) {
+      _variantId = null;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) unawaited(widget.marketplace.openItem(widget.itemId));
+      });
+    }
   }
 
   @override
@@ -355,45 +423,59 @@ final class _ProductDetailScreenState extends State<ProductDetailScreen> {
         : null;
     final selected = item == null ? null : _selected(item);
     return Scaffold(
-      appBar: AppBar(
-        title: const Text('Product details'),
-        backgroundColor: Planext4uColors.navy,
-        foregroundColor: Colors.white,
+      appBar: AppBar(title: const Text('Product details')),
+      body: Planext4uReadingPane(
+        maxWidth: 900,
+        child: item == null ? _productState(state) : _product(item, selected),
       ),
-      body: item == null ? _productState(state) : _product(item, selected),
       bottomNavigationBar: item == null
           ? null
-          : SafeArea(
-              minimum: const EdgeInsets.all(Planext4uSpacing.x4),
-              child: Row(
-                children: [
-                  Expanded(
-                    child: OutlinedButton(
-                      onPressed: selected?.available == true
-                          ? () => _add(selected!)
-                          : null,
-                      child: const Text('Add to cart'),
-                    ),
-                  ),
-                  const SizedBox(width: Planext4uSpacing.x3),
-                  Expanded(
-                    child: FilledButton(
-                      onPressed: selected?.available == true
-                          ? () async {
-                              if (await _add(selected!)) widget.onViewCart();
-                            }
-                          : null,
-                      child: const Text('Buy now'),
-                    ),
-                  ),
-                ],
+          : Planext4uActionBar(
+              child: LayoutBuilder(
+                builder: (context, constraints) {
+                  final stack =
+                      constraints.maxWidth < 290 ||
+                      MediaQuery.textScalerOf(context).scale(1) >= 1.6;
+                  final width = stack
+                      ? constraints.maxWidth
+                      : (constraints.maxWidth - Planext4uSpacing.x3) / 2;
+                  return Wrap(
+                    spacing: Planext4uSpacing.x3,
+                    runSpacing: Planext4uSpacing.x2,
+                    children: [
+                      SizedBox(
+                        width: width,
+                        child: OutlinedButton.icon(
+                          onPressed: selected?.available == true
+                              ? () => _add(selected!)
+                              : null,
+                          icon: const Icon(Icons.add_shopping_cart_rounded),
+                          label: const Text('Add to cart'),
+                        ),
+                      ),
+                      SizedBox(
+                        width: width,
+                        child: FilledButton(
+                          onPressed: selected?.available == true
+                              ? () async {
+                                  if (await _add(selected!)) {
+                                    widget.onViewCart();
+                                  }
+                                }
+                              : null,
+                          child: const Text('Buy now'),
+                        ),
+                      ),
+                    ],
+                  );
+                },
               ),
             ),
     );
   }
 
   Widget _productState(MarketplaceState state) {
-    if (state.status == MarketplaceStatus.failure) {
+    if (state.status != MarketplaceStatus.loading) {
       return Planext4uStatePanel(
         state: Planext4uViewState.error,
         title: 'Product unavailable',
@@ -411,172 +493,259 @@ final class _ProductDetailScreenState extends State<ProductDetailScreen> {
 
   Widget _product(CatalogItem item, CatalogVariant? selected) {
     final price = selected?.price ?? item.price;
-    final compare = selected?.compareAtPrice;
-    return DefaultTabController(
-      length: 4,
-      child: ListView(
-        padding: const EdgeInsets.only(bottom: Planext4uSpacing.x6),
+    final originalPrice = selected?.compareAtPrice;
+    final compare =
+        originalPrice != null &&
+            originalPrice.amountMinor > price.amountMinor &&
+            originalPrice.amountMinor > 0
+        ? originalPrice
+        : null;
+    final theme = Theme.of(context);
+    final details = Padding(
+      padding: const EdgeInsets.symmetric(horizontal: Planext4uSpacing.x4),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          _ProductMedia(item: item),
-          Padding(
-            padding: const EdgeInsets.symmetric(
-              horizontal: Planext4uSpacing.x4,
+          const SizedBox(height: Planext4uSpacing.x3),
+          Semantics(
+            header: true,
+            child: Text(item.name, style: theme.textTheme.headlineMedium),
+          ),
+          if (item.sellerName case final name? when name.isNotEmpty) ...[
+            const SizedBox(height: Planext4uSpacing.x1),
+            Text(
+              name,
+              style: theme.textTheme.bodyMedium?.copyWith(
+                color: theme.colorScheme.onSurfaceVariant,
+              ),
             ),
+          ],
+          const SizedBox(height: Planext4uSpacing.x2),
+          Wrap(
+            spacing: Planext4uSpacing.x2,
+            runSpacing: Planext4uSpacing.x2,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              if (item.ratingAverage case final rating?)
+                Row(
+                  mainAxisSize: MainAxisSize.min,
+                  children: [
+                    ExcludeSemantics(
+                      child: Icon(
+                        Icons.star_rounded,
+                        size: 19,
+                        color: theme.colorScheme.primary,
+                      ),
+                    ),
+                    const SizedBox(width: 4),
+                    Flexible(
+                      child: Text(
+                        '${rating.toStringAsFixed(1)} · ${item.reviewCount} reviews',
+                        style: theme.textTheme.labelMedium,
+                      ),
+                    ),
+                  ],
+                ),
+              if (item.verifiedLocalSeller)
+                const Planext4uStatusPill(
+                  label: 'Verified local seller',
+                  tone: Planext4uStatusTone.success,
+                ),
+            ],
+          ),
+          const SizedBox(height: Planext4uSpacing.x3),
+          Wrap(
+            spacing: Planext4uSpacing.x2,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              Text(
+                price.display(),
+                style: theme.textTheme.headlineMedium?.copyWith(
+                  color: theme.colorScheme.primary,
+                  fontFeatures: Planext4uTextStyles.identifier.fontFeatures,
+                ),
+              ),
+              if (compare != null)
+                Text(
+                  compare.display(),
+                  style: theme.textTheme.bodyMedium?.copyWith(
+                    color: theme.colorScheme.onSurfaceVariant,
+                    decoration: TextDecoration.lineThrough,
+                  ),
+                ),
+              if (compare != null)
+                Planext4uStatusPill(
+                  label:
+                      '${(((compare.amountMinor - price.amountMinor) * 100) / compare.amountMinor).round()}% off',
+                  tone: Planext4uStatusTone.success,
+                ),
+            ],
+          ),
+          if (item.variants.isNotEmpty) ...[
+            const SizedBox(height: Planext4uSpacing.x4),
+            Text('Size', style: Theme.of(context).textTheme.titleMedium),
+            const SizedBox(height: Planext4uSpacing.x2),
+            Wrap(
+              spacing: Planext4uSpacing.x2,
+              children: [
+                for (final variant in item.variants)
+                  ChoiceChip(
+                    label: Text(variant.label),
+                    selected: selected?.id == variant.id,
+                    onSelected: variant.available
+                        ? (_) => setState(() => _variantId = variant.id)
+                        : null,
+                  ),
+              ],
+            ),
+          ],
+          const SizedBox(height: Planext4uSpacing.x4),
+          Material(
+            color: theme.colorScheme.surfaceContainerLow,
+            borderRadius: BorderRadius.circular(Planext4uRadii.control),
+            child: ListTile(
+              leading: const Planext4uIconTile(
+                Icons.local_shipping_outlined,
+                size: 34,
+              ),
+              title: const Text('Delivery estimate'),
+              subtitle: Text(
+                selected?.available == false
+                    ? 'Currently unavailable'
+                    : item.deliveryEstimate ??
+                          'Available delivery times appear at checkout.',
+              ),
+            ),
+          ),
+          const SizedBox(height: Planext4uSpacing.x4),
+        ],
+      ),
+    );
+    final media = _ProductMedia(key: ValueKey(item.id), item: item);
+    return ListView(
+      padding: const EdgeInsets.only(bottom: Planext4uSpacing.x6),
+      children: [
+        LayoutBuilder(
+          builder: (context, constraints) {
+            final split =
+                constraints.maxWidth >= 720 &&
+                MediaQuery.textScalerOf(context).scale(1) < 1.45;
+            if (!split) return Column(children: [media, details]);
+            return Padding(
+              padding: const EdgeInsetsDirectional.fromSTEB(16, 8, 0, 8),
+              child: Row(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Expanded(
+                    child: ClipRRect(
+                      borderRadius: BorderRadius.circular(Planext4uRadii.card),
+                      child: media,
+                    ),
+                  ),
+                  Expanded(child: details),
+                ],
+              ),
+            );
+          },
+        ),
+        Padding(
+          padding: const EdgeInsets.symmetric(horizontal: Planext4uSpacing.x4),
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.stretch,
+            children: [
+              const Planext4uSectionHeader(title: 'About this product'),
+              const SizedBox(height: Planext4uSpacing.x2),
+              Wrap(
+                spacing: Planext4uSpacing.x2,
+                children: [
+                  for (final section in _ProductSection.values)
+                    ChoiceChip(
+                      label: Text(section.label),
+                      selected: _section == section,
+                      onSelected: (_) => setState(() => _section = section),
+                    ),
+                ],
+              ),
+              const SizedBox(height: Planext4uSpacing.x2),
+              switch (_section) {
+                _ProductSection.description => Text(
+                  item.description ?? item.summary,
+                ),
+                _ProductSection.specifications => _Specifications(
+                  item.specifications,
+                ),
+                _ProductSection.reviews => _Reviews(item.reviews),
+                _ProductSection.questions => _Questions(
+                  item.questions,
+                  onAsk: () => _askQuestion(item),
+                ),
+              },
+            ],
+          ),
+        ),
+        if (item.relatedItemIds.isNotEmpty)
+          Padding(
+            padding: const EdgeInsets.all(Planext4uSpacing.x4),
             child: Column(
               crossAxisAlignment: CrossAxisAlignment.start,
               children: [
-                if (item.verifiedLocalSeller)
-                  const Planext4uStatusPill(
-                    label: 'Verified local seller',
-                    tone: Planext4uStatusTone.success,
-                  ),
-                const SizedBox(height: Planext4uSpacing.x3),
                 Text(
-                  item.name,
-                  style: Theme.of(context).textTheme.headlineSmall,
+                  'Related local products',
+                  style: Theme.of(context).textTheme.titleLarge,
                 ),
                 const SizedBox(height: Planext4uSpacing.x2),
-                Row(
-                  children: [
-                    const Icon(Icons.star, color: Color(0xFFF59E0B), size: 20),
-                    const SizedBox(width: Planext4uSpacing.x1),
-                    Text(
-                      '${item.ratingAverage?.toStringAsFixed(1) ?? 'New'} (${item.reviewCount} reviews)',
-                    ),
-                  ],
-                ),
-                const SizedBox(height: Planext4uSpacing.x3),
                 Wrap(
                   spacing: Planext4uSpacing.x2,
-                  crossAxisAlignment: WrapCrossAlignment.center,
                   children: [
-                    Text(
-                      price.display(),
-                      style: Theme.of(context).textTheme.headlineSmall
-                          ?.copyWith(fontWeight: FontWeight.w800),
-                    ),
-                    if (compare != null)
-                      Text(
-                        compare.display(),
-                        style: const TextStyle(
-                          decoration: TextDecoration.lineThrough,
+                    for (final relatedId in item.relatedItemIds)
+                      ActionChip(
+                        avatar: const Icon(
+                          Icons.local_offer_outlined,
+                          size: 18,
                         ),
-                      ),
-                    if (compare != null)
-                      Text(
-                        '${(((compare.amountMinor - price.amountMinor) * 100) / compare.amountMinor).round()}% off',
-                        style: const TextStyle(
-                          color: Planext4uColors.success,
-                          fontWeight: FontWeight.w700,
-                        ),
-                      ),
-                  ],
-                ),
-                if (item.variants.isNotEmpty) ...[
-                  const SizedBox(height: Planext4uSpacing.x4),
-                  Text('Size', style: Theme.of(context).textTheme.titleMedium),
-                  const SizedBox(height: Planext4uSpacing.x2),
-                  Wrap(
-                    spacing: Planext4uSpacing.x2,
-                    children: [
-                      for (final variant in item.variants)
-                        ChoiceChip(
-                          label: Text(variant.label),
-                          selected: selected?.id == variant.id,
-                          onSelected: variant.available
-                              ? (_) => setState(() => _variantId = variant.id)
-                              : null,
-                        ),
-                    ],
-                  ),
-                ],
-                const SizedBox(height: Planext4uSpacing.x4),
-                Card(
-                  child: ListTile(
-                    leading: const Icon(Icons.local_shipping_outlined),
-                    title: const Text('Delivery estimate'),
-                    subtitle: Text(
-                      selected?.available == false
-                          ? 'Currently unavailable'
-                          : item.deliveryEstimate ??
-                                'Available delivery times appear at checkout.',
-                    ),
-                  ),
-                ),
-                const SizedBox(height: Planext4uSpacing.x4),
-              ],
-            ),
-          ),
-          const TabBar(
-            isScrollable: true,
-            tabs: [
-              Tab(text: 'Description'),
-              Tab(text: 'Specs'),
-              Tab(text: 'Reviews'),
-              Tab(text: 'Q&A'),
-            ],
-          ),
-          SizedBox(
-            height: 220,
-            child: TabBarView(
-              children: [
-                _TabCopy(item.description ?? item.summary),
-                _Specifications(item.specifications),
-                _Reviews(item.reviews),
-                _Questions(item.questions, onAsk: () => _askQuestion(item)),
-              ],
-            ),
-          ),
-          if (item.relatedItemIds.isNotEmpty)
-            Padding(
-              padding: const EdgeInsets.all(Planext4uSpacing.x4),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text(
-                    'Related local products',
-                    style: Theme.of(context).textTheme.titleLarge,
-                  ),
-                  const SizedBox(height: Planext4uSpacing.x2),
-                  Wrap(
-                    spacing: Planext4uSpacing.x2,
-                    children: [
-                      for (final relatedId in item.relatedItemIds)
-                        ActionChip(
-                          avatar: const Icon(
-                            Icons.local_offer_outlined,
-                            size: 18,
-                          ),
-                          label: const Text('View related item'),
-                          onPressed: () => Navigator.of(context).push(
-                            MaterialPageRoute<void>(
-                              builder: (_) => ProductDetailScreen(
-                                itemId: relatedId,
-                                marketplace: widget.marketplace,
-                                cart: widget.cart,
-                                onViewCart: widget.onViewCart,
-                              ),
+                        label: const Text('View related item'),
+                        onPressed: () => Navigator.of(context).push(
+                          MaterialPageRoute<void>(
+                            builder: (_) => ProductDetailScreen(
+                              itemId: relatedId,
+                              marketplace: widget.marketplace,
+                              cart: widget.cart,
+                              onViewCart: widget.onViewCart,
                             ),
                           ),
                         ),
-                    ],
-                  ),
-                ],
-              ),
+                      ),
+                  ],
+                ),
+              ],
             ),
-        ],
-      ),
+          ),
+      ],
     );
   }
 
   Future<bool> _add(CatalogVariant variant) async {
-    final added = await widget.cart.setItem(variant.id, 1);
-    if (!mounted) return added;
+    final marketplace = widget.marketplace;
+    final cart = widget.cart;
+    final revision = marketplace.locationRevision;
+    if (marketplace.state.selectedItem?.id != widget.itemId ||
+        !marketplace.state.selectedItem!.variants.any(
+          (v) => identical(v, variant),
+        )) {
+      return false;
+    }
+    final added = await cart.setItem(variant.id, 1);
+    if (!mounted ||
+        !identical(marketplace, widget.marketplace) ||
+        !identical(cart, widget.cart) ||
+        revision != marketplace.locationRevision) {
+      return false;
+    }
     ScaffoldMessenger.of(context).showSnackBar(
       SnackBar(
         content: Text(
           added
-              ? '${variant.label} added with the latest server price.'
+              ? '${variant.label} added to your cart.'
               : widget.cart.state.message ?? 'Couldn’t update the cart.',
         ),
         action: added
@@ -588,13 +757,15 @@ final class _ProductDetailScreenState extends State<ProductDetailScreen> {
   }
 
   Future<void> _askQuestion(CatalogItem item) async {
-    final controller = TextEditingController();
+    final marketplace = widget.marketplace;
+    final revision = marketplace.locationRevision;
+    var draft = '';
     final question = await showDialog<String>(
       context: context,
       builder: (dialogContext) => AlertDialog(
         title: const Text('Ask the seller'),
         content: TextField(
-          controller: controller,
+          onChanged: (value) => draft = value,
           autofocus: true,
           maxLength: 500,
           minLines: 2,
@@ -612,7 +783,7 @@ final class _ProductDetailScreenState extends State<ProductDetailScreen> {
           ),
           FilledButton(
             onPressed: () {
-              final value = controller.text.trim();
+              final value = draft.trim();
               if (value.length >= 5) Navigator.pop(dialogContext, value);
             },
             child: const Text('Submit question'),
@@ -620,16 +791,33 @@ final class _ProductDetailScreenState extends State<ProductDetailScreen> {
         ],
       ),
     );
-    controller.dispose();
-    if (question == null || !mounted) return;
+    if (question == null ||
+        !mounted ||
+        !identical(marketplace, widget.marketplace) ||
+        revision != marketplace.locationRevision ||
+        marketplace.state.selectedItem?.id != item.id) {
+      return;
+    }
     try {
-      await widget.marketplace.askQuestion(item.id, question);
-      if (!mounted) return;
+      await marketplace.askQuestion(
+        item.id,
+        question,
+        expectedLocationRevision: revision,
+      );
+      if (!mounted ||
+          !identical(marketplace, widget.marketplace) ||
+          revision != marketplace.locationRevision) {
+        return;
+      }
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(content: Text('Your question was sent to the seller.')),
       );
     } catch (_) {
-      if (!mounted) return;
+      if (!mounted ||
+          !identical(marketplace, widget.marketplace) ||
+          revision != marketplace.locationRevision) {
+        return;
+      }
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(
           content: Text('Couldn’t send the question. Please try again.'),
@@ -639,12 +827,21 @@ final class _ProductDetailScreenState extends State<ProductDetailScreen> {
   }
 }
 
-final class _ProductMedia extends StatelessWidget {
-  const _ProductMedia({required this.item});
+final class _ProductMedia extends StatefulWidget {
+  const _ProductMedia({required this.item, super.key});
   final CatalogItem item;
 
   @override
+  State<_ProductMedia> createState() => _ProductMediaState();
+}
+
+class _ProductMediaState extends State<_ProductMedia> {
+  int _visiblePage = 0;
+
+  @override
   Widget build(BuildContext context) {
+    final item = widget.item;
+    final colors = Theme.of(context).colorScheme;
     final now = DateTime.now().toUtc();
     final candidates = <_ProductImageCandidate>[
       for (final presentation in item.media)
@@ -668,42 +865,63 @@ final class _ProductMedia extends StatelessWidget {
       }.where(_safeImageUrl))
         _ProductImageCandidate(url: url, label: '${item.name} product image'),
     ];
-    return Container(
-      height: 260,
-      margin: const EdgeInsets.all(Planext4uSpacing.x4),
-      clipBehavior: Clip.antiAlias,
-      decoration: BoxDecoration(
-        color: const Color(0xFFE3F4F1),
-        borderRadius: BorderRadius.circular(Planext4uRadii.card),
-      ),
-      child: candidates.isEmpty
-          ? const Center(child: Icon(Icons.shopping_bag_outlined, size: 88))
-          : PageView(
-              children: [
-                for (final candidate in candidates)
-                  Semantics(
-                    label: candidate.label,
-                    button: true,
-                    child: InkWell(
-                      onTap: () => Navigator.of(context).push(
-                        MaterialPageRoute<void>(
-                          builder: (_) => _ZoomedProductImage(
-                            candidate: candidate,
-                            title: item.name,
+    return LayoutBuilder(
+      builder: (context, constraints) => Container(
+        height: (constraints.maxWidth * .72).clamp(208.0, 400.0),
+        margin: const EdgeInsets.all(Planext4uSpacing.x4),
+        clipBehavior: Clip.antiAlias,
+        decoration: BoxDecoration(
+          color: colors.surfaceContainerLow,
+          borderRadius: BorderRadius.circular(Planext4uRadii.card),
+        ),
+        child: candidates.isEmpty
+            ? const Planext4uIllustratedProductFallback()
+            : Stack(
+                fit: StackFit.expand,
+                children: [
+                  PageView.builder(
+                    itemCount: candidates.length,
+                    onPageChanged: (index) =>
+                        setState(() => _visiblePage = index),
+                    itemBuilder: (context, index) {
+                      final candidate = candidates[index];
+                      return Semantics(
+                        button: true,
+                        child: InkWell(
+                          onTap: () => Navigator.of(context).push(
+                            MaterialPageRoute<void>(
+                              builder: (_) => _ZoomedProductImage(
+                                candidate: candidate,
+                                title: item.name,
+                              ),
+                            ),
+                          ),
+                          child: Planext4uNetworkImage(
+                            url: candidate.url,
+                            semanticLabel: candidate.label,
+                            variants: candidate.variants,
+                            expiresAt: candidate.expiresAt,
+                            fit: BoxFit.contain,
                           ),
                         ),
-                      ),
-                      child: Planext4uNetworkImage(
-                        url: candidate.url,
-                        semanticLabel: candidate.label,
-                        variants: candidate.variants,
-                        expiresAt: candidate.expiresAt,
-                        fit: BoxFit.contain,
+                      );
+                    },
+                  ),
+                  if (candidates.length > 1)
+                    PositionedDirectional(
+                      bottom: 12,
+                      end: 12,
+                      child: IgnorePointer(
+                        child: Planext4uStatusPill(
+                          label:
+                              '${(_visiblePage + 1).clamp(1, candidates.length)} / ${candidates.length}',
+                          tone: Planext4uStatusTone.neutral,
+                        ),
                       ),
                     ),
-                  ),
-              ],
-            ),
+                ],
+              ),
+      ),
     );
   }
 }
@@ -715,16 +933,19 @@ final class _ZoomedProductImage extends StatelessWidget {
   @override
   Widget build(BuildContext context) => Scaffold(
     appBar: AppBar(title: Text(title)),
-    body: InteractiveViewer(
-      minScale: 0.8,
-      maxScale: 5,
-      child: Center(
-        child: Planext4uNetworkImage(
-          url: candidate.url,
-          semanticLabel: '${candidate.label}, zoomed',
-          variants: candidate.variants,
-          expiresAt: candidate.expiresAt,
-          fit: BoxFit.contain,
+    body: Planext4uReadingPane(
+      maxWidth: 760,
+      child: InteractiveViewer(
+        minScale: 0.8,
+        maxScale: 5,
+        child: Center(
+          child: Planext4uNetworkImage(
+            url: candidate.url,
+            semanticLabel: '${candidate.label}, zoomed',
+            variants: candidate.variants,
+            expiresAt: candidate.expiresAt,
+            fit: BoxFit.contain,
+          ),
         ),
       ),
     ),
@@ -749,56 +970,56 @@ bool _safeImageUrl(String value) {
   return planext4uSafeNetworkImageUrl(value);
 }
 
-final class _TabCopy extends StatelessWidget {
-  const _TabCopy(this.value);
-  final String value;
-  @override
-  Widget build(BuildContext context) => SingleChildScrollView(
-    padding: const EdgeInsets.all(Planext4uSpacing.x4),
-    child: Text(value),
-  );
+enum _ProductSection {
+  description('Description'),
+  specifications('Specs'),
+  reviews('Reviews'),
+  questions('Q&A');
+
+  const _ProductSection(this.label);
+  final String label;
 }
 
 final class _Specifications extends StatelessWidget {
   const _Specifications(this.values);
   final Map<String, String> values;
+
   @override
-  Widget build(BuildContext context) => ListView(
-    padding: const EdgeInsets.all(Planext4uSpacing.x4),
-    children: values.isEmpty
-        ? const [Text('Specifications will be provided by the seller.')]
-        : [
+  Widget build(BuildContext context) => values.isEmpty
+      ? const Text('Specifications will be provided by the seller.')
+      : Column(
+          children: [
             for (final entry in values.entries)
               ListTile(
                 dense: true,
+                contentPadding: EdgeInsets.zero,
                 title: Text(entry.key),
-                trailing: Text(entry.value),
+                subtitle: Text(entry.value),
               ),
           ],
-  );
+        );
 }
 
 final class _Reviews extends StatelessWidget {
   const _Reviews(this.values);
   final List<CatalogReview> values;
+
   @override
   Widget build(BuildContext context) => values.isEmpty
-      ? const _TabCopy('No customer reviews yet.')
-      : ListView.builder(
-          padding: const EdgeInsets.all(Planext4uSpacing.x4),
-          itemCount: values.length,
-          itemBuilder: (context, index) {
-            final review = values[index];
-            return ListTile(
-              contentPadding: EdgeInsets.zero,
-              leading: CircleAvatar(child: Text('${review.score}★')),
-              title: Text(review.authorDisplayName),
-              subtitle: Text(
-                '${review.verifiedPurchase ? 'Verified purchase • ' : ''}'
-                '${review.body}',
+      ? const Text('No customer reviews yet.')
+      : Column(
+          children: [
+            for (final review in values)
+              ListTile(
+                contentPadding: EdgeInsets.zero,
+                leading: CircleAvatar(child: Text('${review.score}★')),
+                title: Text(review.authorDisplayName),
+                subtitle: Text(
+                  '${review.verifiedPurchase ? 'Verified purchase • ' : ''}'
+                  '${review.body}',
+                ),
               ),
-            );
-          },
+          ],
         );
 }
 
@@ -806,47 +1027,32 @@ final class _Questions extends StatelessWidget {
   const _Questions(this.values, {required this.onAsk});
   final List<CatalogQuestion> values;
   final VoidCallback onAsk;
+
   @override
   Widget build(BuildContext context) => Column(
+    crossAxisAlignment: CrossAxisAlignment.stretch,
     children: [
-      Padding(
-        padding: const EdgeInsets.fromLTRB(
-          Planext4uSpacing.x4,
-          Planext4uSpacing.x2,
-          Planext4uSpacing.x4,
-          0,
-        ),
-        child: SizedBox(
-          width: double.infinity,
-          child: OutlinedButton.icon(
-            onPressed: onAsk,
-            icon: const Icon(Icons.help_outline),
-            label: const Text('Ask a question'),
+      OutlinedButton.icon(
+        onPressed: onAsk,
+        icon: const Icon(Icons.help_outline),
+        label: const Text('Ask a question'),
+      ),
+      if (values.isEmpty)
+        const Padding(
+          padding: EdgeInsets.only(top: Planext4uSpacing.x2),
+          child: Text('No customer questions yet.'),
+        )
+      else
+        for (final question in values)
+          ListTile(
+            contentPadding: EdgeInsets.zero,
+            title: Text('Q: ${question.question}'),
+            subtitle: Text(
+              question.answer == null
+                  ? 'Waiting for the seller’s answer'
+                  : 'A: ${question.answer}',
+            ),
           ),
-        ),
-      ),
-      Expanded(
-        child: values.isEmpty
-            ? const _TabCopy('No customer questions yet.')
-            : ListView.builder(
-                padding: const EdgeInsets.symmetric(
-                  horizontal: Planext4uSpacing.x4,
-                ),
-                itemCount: values.length,
-                itemBuilder: (context, index) {
-                  final question = values[index];
-                  return ListTile(
-                    contentPadding: EdgeInsets.zero,
-                    title: Text('Q: ${question.question}'),
-                    subtitle: Text(
-                      question.answer == null
-                          ? 'Waiting for the seller’s answer'
-                          : 'A: ${question.answer}',
-                    ),
-                  );
-                },
-              ),
-      ),
     ],
   );
 }
@@ -869,7 +1075,11 @@ final class _CustomerCartScreenState extends State<CustomerCartScreen> {
   void initState() {
     super.initState();
     widget.controller.addListener(_changed);
-    if (widget.controller.state.cart == null) widget.controller.load();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && widget.controller.state.cart == null) {
+        unawaited(widget.controller.load());
+      }
+    });
   }
 
   @override
@@ -888,32 +1098,42 @@ final class _CustomerCartScreenState extends State<CustomerCartScreen> {
     final cart = state.cart;
     return Scaffold(
       appBar: AppBar(title: const Text('Your cart')),
-      body: cart == null
-          ? Planext4uStatePanel(
-              state: state.status == CartStatus.failure
-                  ? Planext4uViewState.error
-                  : Planext4uViewState.loading,
-              title: state.status == CartStatus.failure
-                  ? 'Couldn’t load cart'
-                  : 'Loading cart',
-              message: 'Checking current prices and availability.',
-              actionLabel: state.status == CartStatus.failure
-                  ? 'Try again'
-                  : null,
-              onAction: state.status == CartStatus.failure
-                  ? widget.controller.load
-                  : null,
-            )
-          : _cart(cart, state),
+      body: Planext4uReadingPane(
+        maxWidth: 760,
+        child: cart == null
+            ? Planext4uStatePanel(
+                state: state.status == CartStatus.failure
+                    ? Planext4uViewState.error
+                    : Planext4uViewState.loading,
+                title: state.status == CartStatus.failure
+                    ? 'Couldn’t load cart'
+                    : 'Loading cart',
+                message: 'Checking current prices and availability.',
+                actionLabel: state.status == CartStatus.failure
+                    ? 'Try again'
+                    : null,
+                onAction: state.status == CartStatus.failure
+                    ? widget.controller.load
+                    : null,
+              )
+            : _cart(cart, state),
+      ),
       bottomNavigationBar: cart == null || cart.items.isEmpty
           ? null
-          : SafeArea(
-              minimum: const EdgeInsets.all(Planext4uSpacing.x4),
-              child: FilledButton(
-                onPressed: cart.canCheckout && widget.onCheckout != null
-                    ? () => widget.onCheckout!(cart)
-                    : null,
-                child: Text('Checkout • ${cart.total.display()}'),
+          : Planext4uActionBar(
+              child: Planext4uPriceAction(
+                label: Planext4uLocalizations.of(context).total,
+                amount: cart.total.display(),
+                action: FilledButton.icon(
+                  onPressed:
+                      cart.canCheckout &&
+                          state.status != CartStatus.updating &&
+                          widget.onCheckout != null
+                      ? () => widget.onCheckout!(cart)
+                      : null,
+                  icon: const Icon(Icons.arrow_forward_rounded),
+                  label: const Text('Checkout'),
+                ),
               ),
             ),
     );
@@ -921,12 +1141,18 @@ final class _CustomerCartScreenState extends State<CustomerCartScreen> {
 
   Widget _cart(CustomerCart cart, CartState state) {
     if (cart.items.isEmpty) {
-      return const Planext4uStatePanel(
-        state: Planext4uViewState.empty,
-        title: 'Your cart is empty',
-        message: 'Browse nearby products to start an order.',
+      return Padding(
+        padding: const EdgeInsets.all(16),
+        child: Planext4uStatePanel(
+          state: Planext4uViewState.empty,
+          title: 'Your cart is empty',
+          message: 'Browse nearby products to start an order.',
+          actionLabel: 'Continue shopping',
+          onAction: () => Navigator.of(context).maybePop(),
+        ),
       );
     }
+    final theme = Theme.of(context);
     return ListView(
       padding: const EdgeInsets.all(Planext4uSpacing.x4),
       children: [
@@ -945,8 +1171,9 @@ final class _CustomerCartScreenState extends State<CustomerCartScreen> {
           ),
         for (final line in cart.items)
           Card(
+            margin: const EdgeInsets.only(bottom: Planext4uSpacing.x2),
             child: Padding(
-              padding: const EdgeInsets.all(Planext4uSpacing.x3),
+              padding: const EdgeInsets.all(Planext4uSpacing.x4),
               child: Column(
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
@@ -954,53 +1181,116 @@ final class _CustomerCartScreenState extends State<CustomerCartScreen> {
                     line.itemName,
                     style: Theme.of(context).textTheme.titleMedium,
                   ),
-                  Text('${line.variantName} • ${line.unitPrice.display()}'),
+                  const SizedBox(height: 4),
+                  Text(
+                    '${line.variantName} · ${line.unitPrice.display()}',
+                    style: theme.textTheme.bodyMedium?.copyWith(
+                      color: theme.colorScheme.onSurfaceVariant,
+                    ),
+                  ),
+                  if (!line.available)
+                    const Padding(
+                      padding: EdgeInsets.only(top: 8),
+                      child: Planext4uStatusPill(
+                        label: 'Unavailable',
+                        tone: Planext4uStatusTone.warning,
+                      ),
+                    ),
                   const SizedBox(height: Planext4uSpacing.x2),
-                  Row(
-                    children: [
-                      IconButton(
-                        tooltip: 'Decrease ${line.itemName}',
-                        onPressed: state.status == CartStatus.updating
-                            ? null
-                            : () => line.quantity == 1
-                                  ? widget.controller.removeItem(line.variantId)
-                                  : widget.controller.setItem(
+                  LayoutBuilder(
+                    builder: (context, constraints) {
+                      final quantity = Material(
+                        color: Theme.of(
+                          context,
+                        ).colorScheme.surfaceContainerLow,
+                        borderRadius: BorderRadius.circular(12),
+                        child: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            IconButton(
+                              tooltip: 'Decrease ${line.itemName}',
+                              onPressed: state.status == CartStatus.updating
+                                  ? null
+                                  : () => line.quantity == 1
+                                        ? widget.controller.removeItem(
+                                            line.variantId,
+                                          )
+                                        : widget.controller.setItem(
+                                            line.variantId,
+                                            line.quantity - 1,
+                                          ),
+                              icon: const Icon(Icons.remove_rounded),
+                            ),
+                            Semantics(
+                              label: 'Quantity ${line.quantity}',
+                              child: Text('${line.quantity}'),
+                            ),
+                            IconButton(
+                              tooltip: 'Increase ${line.itemName}',
+                              onPressed: state.status == CartStatus.updating
+                                  ? null
+                                  : () => widget.controller.setItem(
                                       line.variantId,
-                                      line.quantity - 1,
+                                      line.quantity + 1,
                                     ),
-                        icon: const Icon(Icons.remove_circle_outline),
-                      ),
-                      Semantics(
-                        label: 'Quantity ${line.quantity}',
-                        child: Text('${line.quantity}'),
-                      ),
-                      IconButton(
-                        tooltip: 'Increase ${line.itemName}',
-                        onPressed: state.status == CartStatus.updating
-                            ? null
-                            : () => widget.controller.setItem(
-                                line.variantId,
-                                line.quantity + 1,
-                              ),
-                        icon: const Icon(Icons.add_circle_outline),
-                      ),
-                      const Spacer(),
-                      Text(
+                              icon: const Icon(Icons.add_rounded),
+                            ),
+                          ],
+                        ),
+                      );
+                      final total = Text(
                         line.lineTotal.display(),
-                        style: const TextStyle(fontWeight: FontWeight.w800),
-                      ),
-                    ],
+                        style: theme.textTheme.titleLarge?.copyWith(
+                          fontFeatures:
+                              Planext4uTextStyles.identifier.fontFeatures,
+                        ),
+                      );
+                      if (constraints.maxWidth < 230 ||
+                          MediaQuery.textScalerOf(context).scale(1) >= 1.5) {
+                        return Wrap(
+                          spacing: Planext4uSpacing.x3,
+                          runSpacing: Planext4uSpacing.x2,
+                          crossAxisAlignment: WrapCrossAlignment.center,
+                          children: [quantity, total],
+                        );
+                      }
+                      return Row(
+                        children: [
+                          quantity,
+                          const SizedBox(width: Planext4uSpacing.x3),
+                          Expanded(
+                            child: Align(
+                              alignment: AlignmentDirectional.centerEnd,
+                              child: total,
+                            ),
+                          ),
+                        ],
+                      );
+                    },
                   ),
                 ],
               ),
             ),
           ),
-        const Divider(),
-        _TotalRow(label: 'Subtotal', value: cart.subtotal.display()),
-        _TotalRow(label: 'Discount', value: cart.discount.display()),
-        _TotalRow(label: 'Tax', value: cart.tax.display()),
-        _TotalRow(label: 'Fees', value: cart.fees.display()),
-        _TotalRow(label: 'Total', value: cart.total.display(), strong: true),
+        const SizedBox(height: Planext4uSpacing.x3),
+        Planext4uSectionCard(
+          title: 'Order summary',
+          icon: Icons.receipt_long_outlined,
+          child: Column(
+            children: [
+              _TotalRow(label: 'Subtotal', value: cart.subtotal.display()),
+              _TotalRow(label: 'Discount', value: cart.discount.display()),
+              _TotalRow(label: 'Tax', value: cart.tax.display()),
+              _TotalRow(label: 'Fees', value: cart.fees.display()),
+              const Divider(),
+              _TotalRow(
+                label: 'Total',
+                value: cart.total.display(),
+                strong: true,
+              ),
+            ],
+          ),
+        ),
       ],
     );
   }

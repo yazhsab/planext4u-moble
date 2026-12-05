@@ -1,0 +1,6 @@
+// Google official sample is used only by development/staging builds.
+// Protected production CI must supply AdMob-Protected.xcconfig before building.
+P4U_ADMOB_APP_ID = ca-app-pub-3940256099942544~1458002511
+P4U_ADMOB_APPROVED = NO
+P4U_ADMOB_APPROVED_APP_ID =
+#include? "AdMob-Protected.xcconfig"

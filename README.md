@@ -49,8 +49,10 @@ Lovable proof-of-concept source.
 
 ## Local development
 
-Prerequisites: Flutter 3.41.4 or newer on the stable channel and Dart 3.11.1 or
-newer. The iOS deployment target is 15.0 because the Phase 3 Firebase and
+Use Flutter 3.41.4 with its bundled Dart SDK for reproducible verification.
+The local FVM pin in `.fvmrc` matches every CI workflow; SDK upgrades require
+reviewing dependency resolution, golden images and the native build matrix.
+The iOS deployment target is 15.0 because the Phase 3 Firebase and
 Paystack native SDKs require it.
 
 ```sh
@@ -62,16 +64,22 @@ dart run melos run verify
 Run an application from its directory. Typed compile-time configuration defaults
 to a local development API and rejects insecure HTTP URLs outside development.
 The native flavor and public `APP_ENV` must match.
+With the laptop gateway running, forward its port before launching an Android
+emulator build. The iOS simulator can reach the laptop gateway directly.
 
 ```sh
+adb reverse tcp:8082 tcp:8082
 cd apps/customer
 flutter run \
   --flavor development \
   --dart-define=APP_ENV=development \
-  --dart-define=API_BASE_URL=http://localhost:8080
+  --dart-define=API_BASE_URL=http://127.0.0.1:8082
 ```
 
 Use `apps/vendor` or `apps/rider` for the other role-specific applications.
+The Android development flavor supports local synthetic sign-in when its
+Firebase configuration is absent. Each Firebase-enabled variant uses its
+own package-matched configuration.
 See the [flavor and identity matrix](docs/phase-2/FLAVOR_MATRIX.md) for all
 development, staging and production identifiers, links and build commands.
 
@@ -103,3 +111,10 @@ development, staging and production identifiers, links and build commands.
 - [Design-system baseline](docs/DESIGN_SYSTEM_BASELINE.md)
 - [Greenfield boundary ADR](docs/adr/0001-greenfield-boundary.md)
 - [Backend platform](https://github.com/yazhsab/planext4u-backend)
+
+
+The full verification command first checks the exact Flutter version in `.fvmrc`
+and that Dart comes from the same SDK. Run it with that SDK's `bin` directory
+first on `PATH` (or through the corresponding FVM environment). A different SDK
+may run focused source tests, but its golden results are not release acceptance
+and must not overwrite the pinned baselines.

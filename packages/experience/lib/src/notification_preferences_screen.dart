@@ -58,26 +58,28 @@ class _NotificationPreferencesScreenState
         state.status == NotificationPreferencesStatus.failure;
     return Scaffold(
       appBar: AppBar(title: const Text('Notification preferences')),
-      body: SafeArea(
-        child:
-            state.status == NotificationPreferencesStatus.loading &&
-                !hasPreferences
-            ? const Planext4uStatePanel(
-                state: Planext4uViewState.loading,
-                title: 'Loading notification preferences',
-                message: 'Checking your server-saved channel choices.',
-              )
-            : unavailable && !hasPreferences
-            ? Planext4uStatePanel(
-                state: state.status == NotificationPreferencesStatus.offline
-                    ? Planext4uViewState.offline
-                    : Planext4uViewState.error,
-                title: 'Notification preferences unavailable',
-                message: state.message ?? 'Try again shortly.',
-                actionLabel: 'Try again',
-                onAction: widget.controller.load,
-              )
-            : _content(state),
+      body: Planext4uReadingPane(
+        child: SafeArea(
+          child:
+              state.status == NotificationPreferencesStatus.loading &&
+                  !hasPreferences
+              ? const Planext4uStatePanel(
+                  state: Planext4uViewState.loading,
+                  title: 'Loading notification preferences',
+                  message: 'Loading your saved preferences.',
+                )
+              : unavailable && !hasPreferences
+              ? Planext4uStatePanel(
+                  state: state.status == NotificationPreferencesStatus.offline
+                      ? Planext4uViewState.offline
+                      : Planext4uViewState.error,
+                  title: 'Notification preferences unavailable',
+                  message: state.message ?? 'Try again shortly.',
+                  actionLabel: 'Try again',
+                  onAction: widget.controller.load,
+                )
+              : _content(state),
+        ),
       ),
     );
   }
@@ -89,9 +91,10 @@ class _NotificationPreferencesScreenState
       physics: const AlwaysScrollableScrollPhysics(),
       padding: const EdgeInsets.all(Planext4uSpacing.x4),
       children: [
-        const Planext4uSectionHeader(
+        const Planext4uPageLead(
           title: 'Choose how we contact you',
-          subtitle:
+          icon: Icons.notifications_active_outlined,
+          description:
               'These choices are stored on your account and apply across signed-in devices.',
         ),
         const SizedBox(height: Planext4uSpacing.x3),

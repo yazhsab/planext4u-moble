@@ -16,6 +16,9 @@ dependencies:
     sdk: flutter
   firebase_messaging: ^16.1.1
   geolocator: ^14.0.3
+  image_picker: ^1.2.3
+  video_player: 2.11.1
+  url_launcher: ^6.3.2
   planext4u_api_client: ^0.1.0
   planext4u_design_system: ^0.1.0
   planext4u_core: ^0.1.0
@@ -23,6 +26,7 @@ dependencies:
   planext4u_storage: ^0.1.0
 
 dev_dependencies:
+  crypto: ^3.0.7
   flutter_lints: ^6.0.0
   flutter_test:
     sdk: flutter

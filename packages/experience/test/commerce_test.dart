@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter_test/flutter_test.dart';
@@ -6,6 +7,55 @@ import 'package:planext4u_api_client/planext4u_api_client.dart';
 import 'package:planext4u_experience/planext4u_experience.dart';
 
 void main() {
+  test('an old cart refresh cannot replace an acknowledged mutation', () async {
+    final remote = _DeferredCartRemote();
+    final controller = CartController(remote: remote);
+    addTearDown(controller.dispose);
+    await controller.load();
+    final old = Completer<CustomerCart>();
+    remote.read = old.future;
+    final refresh = controller.load();
+    final mutation = controller.setItem('variant-500ml', 2);
+    remote.write.complete(
+      CustomerCart.fromJson(
+        _cartJson(revision: 2, quantity: 2, totalMinor: 26000),
+      ),
+    );
+    expect(await mutation, isTrue);
+    old.complete(remote.initial);
+    await refresh;
+    expect(controller.state.cart!.revision, 2);
+    expect(controller.state.cart!.items.single.quantity, 2);
+  });
+
+  test('a disposed cart ignores a late acknowledged command', () async {
+    final remote = _DeferredCartRemote();
+    final controller = CartController(remote: remote);
+    await controller.load();
+    final mutation = controller.setItem('variant-500ml', 2);
+    final original = controller.state;
+    controller.dispose();
+    remote.write.complete(
+      CustomerCart.fromJson(_cartJson(revision: 2, totalMinor: 26000)),
+    );
+    expect(await mutation, isFalse);
+    expect(identical(controller.state, original), isTrue);
+  });
+
+  test('cart permits only one in-flight mutation', () async {
+    final remote = _DeferredCartRemote();
+    final controller = CartController(remote: remote);
+    addTearDown(controller.dispose);
+    await controller.load();
+    final mutation = controller.setItem('variant-500ml', 2);
+    expect(await controller.setItem('variant-500ml', 3), isFalse);
+    expect(await controller.removeItem('variant-500ml'), isFalse);
+    expect(remote.writes, 1);
+    remote.write.complete(
+      CustomerCart.fromJson(_cartJson(revision: 2, totalMinor: 26000)),
+    );
+    expect(await mutation, isTrue);
+  });
   test('cart decodes the pinned backend fixture and checkout capability', () {
     final fixture = File(
       '${_workspaceRoot().path}/packages/api_client/contracts/commerce_cart.fixture.json',
@@ -67,6 +117,32 @@ void main() {
       expect(controller.state.message, contains('cart changed'));
     },
   );
+}
+
+final class _DeferredCartRemote implements CartRemote {
+  final initial = CustomerCart.fromJson(_cartJson(totalMinor: 13000));
+  Future<CustomerCart>? read;
+  final write = Completer<CustomerCart>();
+  int writes = 0;
+  @override
+  Future<CustomerCart> getCart() => read ?? Future.value(initial);
+  @override
+  Future<CustomerCart> setItem({
+    required String variantId,
+    required int quantity,
+    required int expectedRevision,
+    String? idempotencyKey,
+  }) {
+    writes++;
+    return write.future;
+  }
+
+  @override
+  Future<CustomerCart> removeItem({
+    required String variantId,
+    required int expectedRevision,
+    String? idempotencyKey,
+  }) => throw StateError('A second mutation must not start.');
 }
 
 Directory _workspaceRoot() {

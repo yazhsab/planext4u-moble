@@ -56,24 +56,26 @@ class _IdentitySessionManagementScreenState
         state.status == IdentitySessionManagementStatus.failure;
     return Scaffold(
       appBar: AppBar(title: const Text('Signed-in devices')),
-      body: SafeArea(
-        child: initialLoading
-            ? const Planext4uStatePanel(
-                state: Planext4uViewState.loading,
-                title: 'Loading signed-in devices',
-                message: 'Checking redacted session records.',
-              )
-            : unavailable && !hasSessions
-            ? Planext4uStatePanel(
-                state: state.status == IdentitySessionManagementStatus.offline
-                    ? Planext4uViewState.offline
-                    : Planext4uViewState.error,
-                title: 'Signed-in devices unavailable',
-                message: state.message ?? 'Try again shortly.',
-                actionLabel: 'Try again',
-                onAction: widget.controller.load,
-              )
-            : _content(state),
+      body: Planext4uReadingPane(
+        child: SafeArea(
+          child: initialLoading
+              ? const Planext4uStatePanel(
+                  state: Planext4uViewState.loading,
+                  title: 'Loading signed-in devices',
+                  message: 'Checking redacted session records.',
+                )
+              : unavailable && !hasSessions
+              ? Planext4uStatePanel(
+                  state: state.status == IdentitySessionManagementStatus.offline
+                      ? Planext4uViewState.offline
+                      : Planext4uViewState.error,
+                  title: 'Signed-in devices unavailable',
+                  message: state.message ?? 'Try again shortly.',
+                  actionLabel: 'Try again',
+                  onAction: widget.controller.load,
+                )
+              : _content(state),
+        ),
       ),
     );
   }

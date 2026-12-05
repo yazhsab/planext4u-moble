@@ -38,6 +38,11 @@ void main() {
       await tester.pumpAndSettle();
       expect(find.text('Home'), findsWidgets);
       expect(find.text('Daily needs'), findsOneWidget);
+      await tester.scrollUntilVisible(
+        find.text('Fresh milk'),
+        300,
+        scrollable: find.byType(Scrollable).first,
+      );
       expect(find.text('Fresh milk'), findsOneWidget);
       expect(find.text('₹65.00'), findsOneWidget);
       expect(evidence, ['consent', 'login', 'location', 'home', 'catalog']);
@@ -175,7 +180,7 @@ void main() {
     'MOB-E2E-005 food cart restaurant queue dispatch tracking and chat expiry',
     (tester) async {
       final remote = _Phase4FoodRemote();
-      final controller = FoodController(remote: remote);
+      final controller = FoodController(remote: remote, postalCode: '600001');
       await tester.pumpWidget(
         MaterialApp(home: CustomerFoodScreen(controller: controller)),
       );
@@ -190,7 +195,8 @@ void main() {
       await tester.ensureVisible(review);
       await tester.tap(review);
       await tester.pumpAndSettle();
-      expect(find.text('Server-confirmed total'), findsOneWidget);
+      expect(find.text('Review food order'), findsOneWidget);
+      expect(find.text('Total'), findsOneWidget);
       expect(find.text('₹434.50'), findsWidgets);
       await tester.tap(find.byKey(const ValueKey('place-food-order')));
       await tester.pumpAndSettle();
@@ -210,6 +216,7 @@ void main() {
         'menu',
         'server_price',
         'payment_capture',
+        'tracking',
         'restaurant_ACCEPTED',
         'tracking',
         'restaurant_PREPARING',
@@ -433,17 +440,18 @@ final class _SyntheticCatalogRemote implements CatalogRemote {
 }
 
 final class _Phase3TransactionRemote implements TransactionRemote {
+  final _now = DateTime.now().toUtc();
   final address = const CustomerAddress(
     id: 'address-synthetic-001',
     label: 'Home',
     postalCode: '600001',
     locality: 'Chennai',
   );
-  final slot = CustomerDeliverySlot(
+  late final slot = CustomerDeliverySlot(
     id: 'slot-synthetic-001',
     country: 'IN',
-    windowStart: DateTime.utc(2026, 8, 28, 10),
-    windowEnd: DateTime.utc(2026, 8, 28, 14),
+    windowStart: _now.add(const Duration(days: 1)),
+    windowEnd: _now.add(const Duration(days: 1, hours: 4)),
     fee: const CatalogMoney(amountMinor: 3000, currency: 'INR'),
     capacity: 100,
   );
@@ -491,13 +499,13 @@ final class _Phase3TransactionRemote implements TransactionRemote {
     paymentMethods: const [CustomerPaymentMethod.cod],
     warnings: const [],
     allowedActions: const {'PLACE_ORDER'},
-    expiresAt: DateTime.utc(2026, 8, 27, 10, 10),
+    expiresAt: _now.add(const Duration(minutes: 10)),
   );
   late final paymentValue = CustomerPayment(
     id: 'payment-synthetic-001',
     orderReference: 'order-synthetic-001',
     method: CustomerPaymentMethod.cod,
-    status: 'CAPTURED',
+    status: 'AUTHORISED',
     amount: quoteValue.total,
     allowedActions: const {},
     updatedAt: DateTime.utc(2026, 8, 27, 10, 1),
@@ -508,6 +516,7 @@ final class _Phase3TransactionRemote implements TransactionRemote {
     status: 'PLACED',
     total: quoteValue.total,
     paymentMethod: CustomerPaymentMethod.cod,
+    paymentId: paymentValue.id,
     lines: const [
       CustomerOrderLine(
         variantId: 'variant-synthetic-001',
@@ -517,8 +526,8 @@ final class _Phase3TransactionRemote implements TransactionRemote {
         lineTotal: CatalogMoney(amountMinor: 10000, currency: 'INR'),
       ),
     ],
-    deliveryWindowStart: DateTime.utc(2026, 8, 28, 10),
-    deliveryWindowEnd: DateTime.utc(2026, 8, 28, 14),
+    deliveryWindowStart: slot.windowStart,
+    deliveryWindowEnd: slot.windowEnd,
     allowedActions: const {'VIEW_TRACKING', 'REQUEST_CANCELLATION'},
     timeline: [
       OrderTimelineEvent(
@@ -781,6 +790,17 @@ final class _Phase4ServiceRemote implements ServiceBookingRemote {
   }
 
   @override
+  Future<List<CustomerAddress>> addresses() async => const [
+    CustomerAddress(
+      id: 'address-service-synthetic-001',
+      label: 'Service home',
+      line1: '42 Service Lane',
+      locality: 'Chennai',
+      postalCode: '600001',
+      isDefault: true,
+    ),
+  ];
+  @override
   Future<List<ServiceOffering>> offerings({
     required String postalCode,
     String? categoryId,
@@ -823,6 +843,7 @@ final class _Phase4ServiceRemote implements ServiceBookingRemote {
   Future<ServiceBooking> create({
     required String holdId,
     required ServicePaymentMethod paymentMethod,
+    required String addressId,
   }) async {
     evidence.add('payment');
     return _booking;
@@ -947,6 +968,7 @@ final class _Phase4FoodRemote implements FoodRemote {
     status: _status,
     total: const CatalogMoney(amountMinor: 43450, currency: 'INR'),
     paymentStatus: _refunded ? 'REFUNDED' : 'CAPTURED',
+    paymentMethod: 'RAZORPAY',
     refundState: _refunded ? 'REFUNDED' : '',
     pricingVersion: 'food-pricing-v1',
     acceptBy: DateTime.now().toUtc().add(const Duration(minutes: 3)),
@@ -1023,6 +1045,7 @@ final class _Phase4FoodRemote implements FoodRemote {
 
   @override
   Future<FoodOrder> placeOrder(String cartId, String paymentMethod) async {
+    expect(paymentMethod, 'RAZORPAY');
     evidence.add('payment_capture');
     return _order;
   }

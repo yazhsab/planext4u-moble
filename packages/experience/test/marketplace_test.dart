@@ -1,7 +1,39 @@
+import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:planext4u_experience/planext4u_experience.dart';
 
 void main() {
+  testWidgets(
+    'catalog advertisement preserves product selection and result indexing',
+    (tester) async {
+      final item = CatalogItem.fromJson(_itemJson());
+      final controller = MarketplaceController(
+        remote: _MarketplaceRemote(item),
+      );
+      addTearDown(controller.dispose);
+      await controller.discover();
+      String? selected;
+      await tester.pumpWidget(
+        MaterialApp(
+          supportedLocales: Planext4uLocalizations.supportedLocales,
+          localizationsDelegates: Planext4uLocalizations.localizationsDelegates,
+          home: Scaffold(
+            body: MarketplaceExploreScreen(
+              controller: controller,
+              onItemSelected: (id) => selected = id,
+              advertisementBuilder: (_, placement) =>
+                  Text('Optional ${placement.wireValue}'),
+            ),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('Optional CATALOG_BANNER'), findsOneWidget);
+      await tester.tap(find.text(item.name));
+      expect(selected, item.id);
+      expect(tester.takeException(), isNull);
+    },
+  );
   test(
     'product detail contract decodes seller, ratings, specs and variants',
     () {

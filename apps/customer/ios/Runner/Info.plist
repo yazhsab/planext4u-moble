@@ -37,6 +37,16 @@
 	<string>????</string>
 	<key>CFBundleVersion</key>
 	<string>$(FLUTTER_BUILD_NUMBER)</string>
+	<key>GADApplicationIdentifier</key>
+	<string>$(P4U_ADMOB_APP_ID)</string>
+	<key>GADDelayAppMeasurementInit</key>
+	<true/>
+	<key>P4UAdEnvironment</key>
+	<string>$(APP_ENV)</string>
+	<key>P4UAdProductionApproved</key>
+	<string>$(P4U_ADMOB_APPROVED)</string>
+	<key>P4UAdApprovedAppID</key>
+	<string>$(P4U_ADMOB_APPROVED_APP_ID)</string>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
 	<key>NSLocationWhenInUseUsageDescription</key>

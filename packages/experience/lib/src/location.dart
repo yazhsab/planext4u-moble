@@ -16,7 +16,10 @@ final class ServiceLocation {
     required this.label,
     this.postalCode,
   }) {
-    if (latitude < -90 ||
+    if (!latitude.isFinite ||
+        !longitude.isFinite ||
+        !accuracyMetres.isFinite ||
+        latitude < -90 ||
         latitude > 90 ||
         longitude < -180 ||
         longitude > 180 ||
@@ -74,6 +77,43 @@ abstract interface class DeviceLocationPlatform {
   Future<ServiceLocation> currentLocation();
   Future<bool> openAppSettings();
   Future<bool> openLocationSettings();
+}
+
+/// Acquires a recent device fix after the caller has obtained purpose consent.
+Future<ServiceLocation> acquireFreshDeviceLocation(
+  DeviceLocationPlatform platform, {
+  DateTime Function()? clock,
+}) async {
+  if (!await platform.serviceEnabled()) {
+    throw StateError('Enable device location services and try again.');
+  }
+  var permission = await platform.checkPermission();
+  if (permission == LocationPermissionState.denied) {
+    permission = await platform.requestPermission();
+  }
+  if (permission == LocationPermissionState.deniedForever) {
+    throw StateError('Allow location access in app settings and try again.');
+  }
+  if (permission != LocationPermissionState.granted) {
+    throw StateError(
+      'Location permission is required. Allow access and retry.',
+    );
+  }
+  final location = await platform.currentLocation().timeout(
+    const Duration(seconds: 15),
+  );
+  final age = (clock?.call() ?? DateTime.now()).toUtc().difference(
+    location.capturedAt,
+  );
+  if (age > const Duration(minutes: 2) ||
+      age < const Duration(seconds: -5) ||
+      location.accuracyMetres <= 0 ||
+      location.accuracyMetres > 100) {
+    throw StateError(
+      'A recent, accurate location is required. Try again outdoors.',
+    );
+  }
+  return location;
 }
 
 final class GeolocatorDeviceLocation implements DeviceLocationPlatform {
@@ -134,6 +174,7 @@ final class GeocodeCandidate {
     required this.postalCode,
     required this.latitude,
     required this.longitude,
+    this.source,
   });
 
   factory GeocodeCandidate.fromJson(Object? value) {
@@ -143,7 +184,8 @@ final class GeocodeCandidate {
         value['locality'] is! String ||
         value['postal_code'] is! String ||
         value['latitude'] is! num ||
-        value['longitude'] is! num) {
+        value['longitude'] is! num ||
+        (value['source'] != null && value['source'] != 'GOOGLE_MAPS')) {
       throw const FormatException('Geocoding candidate is invalid.');
     }
     return GeocodeCandidate(
@@ -153,6 +195,7 @@ final class GeocodeCandidate {
       postalCode: value['postal_code']! as String,
       latitude: (value['latitude']! as num).toDouble(),
       longitude: (value['longitude']! as num).toDouble(),
+      source: value['source'] as String?,
     );
   }
 
@@ -162,6 +205,9 @@ final class GeocodeCandidate {
   final String postalCode;
   final double latitude;
   final double longitude;
+
+  /// Provider attribution for remote search results; absent for local zones.
+  final String? source;
 
   ServiceLocation toServiceLocation(DateTime now) => ServiceLocation(
     latitude: latitude,
@@ -267,56 +313,82 @@ final class LocationController extends ChangeNotifier {
   final ServiceabilityRemote _remote;
   final LocationConsentCheck _hasConsent;
   LocationState _state = const LocationState(status: LocationStatus.education);
+  bool _disposed = false;
+  int _operationEpoch = 0;
 
   LocationState get state => _state;
 
+  /// Restore only before any user action in this controller lifetime. A skip,
+  /// retry or explicit selection cancels a delayed cache read as well as GPS.
+  Future<void> restoreSavedLocation(
+    Future<ServiceLocation?> Function() read,
+  ) async {
+    if (_disposed || _operationEpoch != 0) return;
+    final epoch = ++_operationEpoch;
+    if (!_currentWithConsent(epoch)) return;
+    final selected = await read();
+    if (!_currentWithConsent(epoch) || selected == null) return;
+    await _resolve(selected, epoch);
+  }
+
   Future<void> useCurrentLocation() async {
-    if (!_hasConsent()) {
-      _set(const LocationState(status: LocationStatus.consentRequired));
-      return;
-    }
-    if (!await _platform.serviceEnabled()) {
-      _set(const LocationState(status: LocationStatus.serviceDisabled));
-      return;
-    }
-    var permission = await _platform.checkPermission();
-    if (permission == LocationPermissionState.denied) {
-      _set(const LocationState(status: LocationStatus.requestingPermission));
-      permission = await _platform.requestPermission();
-    }
-    if (permission == LocationPermissionState.deniedForever) {
-      _set(const LocationState(status: LocationStatus.permissionDeniedForever));
-      return;
-    }
-    if (permission != LocationPermissionState.granted) {
-      _set(const LocationState(status: LocationStatus.permissionDenied));
-      return;
-    }
-    _set(const LocationState(status: LocationStatus.locating));
+    final epoch = ++_operationEpoch;
+    if (!_currentWithConsent(epoch)) return;
     try {
-      await _resolve(await _platform.currentLocation());
+      final enabled = await _platform.serviceEnabled();
+      if (!_currentWithConsent(epoch)) return;
+      if (!enabled) {
+        _set(const LocationState(status: LocationStatus.serviceDisabled));
+        return;
+      }
+      var permission = await _platform.checkPermission();
+      if (!_currentWithConsent(epoch)) return;
+      if (permission == LocationPermissionState.denied) {
+        _set(const LocationState(status: LocationStatus.requestingPermission));
+        if (!_currentWithConsent(epoch)) return;
+        permission = await _platform.requestPermission();
+        if (!_currentWithConsent(epoch)) return;
+      }
+      if (permission == LocationPermissionState.deniedForever) {
+        _set(
+          const LocationState(status: LocationStatus.permissionDeniedForever),
+        );
+        return;
+      }
+      if (permission != LocationPermissionState.granted) {
+        _set(const LocationState(status: LocationStatus.permissionDenied));
+        return;
+      }
+      _set(const LocationState(status: LocationStatus.locating));
+      if (!_currentWithConsent(epoch)) return;
+      final location = await _platform.currentLocation();
+      if (!_currentWithConsent(epoch)) return;
+      await _resolve(location, epoch);
     } catch (_) {
-      _set(const LocationState(status: LocationStatus.failure));
+      if (_currentWithConsent(epoch)) {
+        _set(const LocationState(status: LocationStatus.failure));
+      }
     }
   }
 
   Future<void> selectManual(ServiceLocation location) async {
-    if (!_hasConsent()) {
-      _set(const LocationState(status: LocationStatus.consentRequired));
-      return;
-    }
-    await _resolve(location);
+    final epoch = ++_operationEpoch;
+    if (!_currentWithConsent(epoch)) return;
+    await _resolve(location, epoch);
   }
 
-  Future<void> _resolve(ServiceLocation location) async {
+  Future<void> _resolve(ServiceLocation location, int epoch) async {
+    if (!_currentWithConsent(epoch)) return;
     _set(
       LocationState(
         status: LocationStatus.checkingServiceability,
         location: location,
       ),
     );
+    if (!_currentWithConsent(epoch)) return;
     try {
       final decision = await _remote.check(location);
+      if (!_currentWithConsent(epoch)) return;
       _set(
         LocationState(
           status: decision.serviceable
@@ -327,20 +399,49 @@ final class LocationController extends ChangeNotifier {
         ),
       );
     } on ApiTransportFailure {
-      _set(LocationState(status: LocationStatus.offline, location: location));
+      if (_currentWithConsent(epoch)) {
+        _set(LocationState(status: LocationStatus.offline, location: location));
+      }
     } catch (_) {
-      _set(LocationState(status: LocationStatus.failure, location: location));
+      if (_currentWithConsent(epoch)) {
+        _set(LocationState(status: LocationStatus.failure, location: location));
+      }
     }
   }
 
-  Future<void> openAppSettings() => _platform.openAppSettings();
-  Future<void> openLocationSettings() => _platform.openLocationSettings();
+  Future<void> openAppSettings() async {
+    if (!_disposed) await _platform.openAppSettings();
+  }
 
-  void retry() => _set(const LocationState(status: LocationStatus.education));
+  Future<void> openLocationSettings() async {
+    if (!_disposed) await _platform.openLocationSettings();
+  }
+
+  void retry() {
+    _operationEpoch++;
+    _set(const LocationState(status: LocationStatus.education));
+  }
+
+  bool _currentWithConsent(int epoch) {
+    if (_disposed || epoch != _operationEpoch) return false;
+    if (!_hasConsent()) {
+      _set(const LocationState(status: LocationStatus.consentRequired));
+      return false;
+    }
+    return true;
+  }
 
   void _set(LocationState value) {
+    if (_disposed) return;
     _state = value;
     notifyListeners();
+  }
+
+  @override
+  void dispose() {
+    _disposed = true;
+    _operationEpoch++;
+    super.dispose();
   }
 }
 
@@ -354,87 +455,107 @@ final class LocationGateView extends StatelessWidget {
     required this.child,
     super.key,
   });
-
   final LocationState state;
-  final VoidCallback onUseCurrent;
-  final VoidCallback onChooseManual;
-  final VoidCallback onRetry;
-  final VoidCallback onOpenSettings;
+  final VoidCallback onUseCurrent, onChooseManual, onRetry, onOpenSettings;
   final Widget child;
 
   @override
   Widget build(BuildContext context) {
-    final strings = Planext4uLocalizations.of(context);
     if (state.canContinue) return child;
-    if ({
+    final strings = Planext4uLocalizations.of(context);
+    final copy = strings.locationOnboarding;
+    final busy = {
       LocationStatus.requestingPermission,
       LocationStatus.locating,
       LocationStatus.checkingServiceability,
-    }.contains(state.status)) {
-      return const Planext4uStatePanel(
+    }.contains(state.status);
+    final panel = switch (state.status) {
+      LocationStatus.requestingPermission ||
+      LocationStatus.locating ||
+      LocationStatus.checkingServiceability => Planext4uStatePanel(
         state: Planext4uViewState.loading,
-        title: 'Checking your area',
-        message: 'This takes only a moment.',
-      );
-    }
-    if (state.status == LocationStatus.permissionDeniedForever) {
-      return Planext4uStatePanel(
+        title: copy(LocationOnboardingText.checkingArea),
+        message: copy(LocationOnboardingText.checkingAreaMessage),
+      ),
+      LocationStatus.permissionDeniedForever => Planext4uStatePanel(
         state: Planext4uViewState.permissionDenied,
-        title: 'Location permission is off',
-        message: 'Enable location permission in Settings, or choose manually.',
-        actionLabel: 'Open settings',
+        title: copy(LocationOnboardingText.permissionOff),
+        message: copy(LocationOnboardingText.permissionOffDescription),
+        actionLabel: copy(LocationOnboardingText.openSettings),
         onAction: onOpenSettings,
-      );
-    }
-    if (state.status == LocationStatus.serviceDisabled) {
-      return Planext4uStatePanel(
+      ),
+      LocationStatus.serviceDisabled => Planext4uStatePanel(
         state: Planext4uViewState.permissionDenied,
-        title: 'Turn on location services',
-        message: 'Turn on GPS, or choose your area manually.',
-        actionLabel: 'Open location settings',
+        title: copy(LocationOnboardingText.servicesOff),
+        message: copy(LocationOnboardingText.servicesOffDescription),
+        actionLabel: copy(LocationOnboardingText.openLocationSettings),
         onAction: onOpenSettings,
-      );
-    }
-    if (state.status == LocationStatus.offline) {
-      return Planext4uStatePanel(
+      ),
+      LocationStatus.permissionDenied => Planext4uStatePanel(
+        state: Planext4uViewState.permissionDenied,
+        title: copy(LocationOnboardingText.permissionDenied),
+        message: copy(LocationOnboardingText.permissionDeniedDescription),
+        actionLabel: strings.allowLocation,
+        onAction: onUseCurrent,
+      ),
+      LocationStatus.offline => Planext4uStatePanel(
         state: Planext4uViewState.offline,
-        title: 'Can’t check this area offline',
-        message: 'Reconnect to confirm service availability.',
+        title: copy(LocationOnboardingText.offline),
+        message: copy(LocationOnboardingText.offlineMessage),
         actionLabel: strings.retry,
         onAction: onRetry,
-      );
-    }
-    if (state.status == LocationStatus.unserviceable) {
-      return Planext4uStatePanel(
+      ),
+      LocationStatus.unserviceable => Planext4uStatePanel(
         state: Planext4uViewState.empty,
-        title: 'We’re not in this area yet',
-        message: 'Choose another location to see available services.',
+        title: copy(LocationOnboardingText.unavailableArea),
+        message: copy(LocationOnboardingText.unavailableAreaDescription),
         actionLabel: strings.chooseManually,
         onAction: onChooseManual,
-      );
-    }
-    return Padding(
-      padding: const EdgeInsets.all(Planext4uSpacing.x5),
-      child: Column(
-        mainAxisAlignment: MainAxisAlignment.center,
+      ),
+      LocationStatus.failure => Planext4uStatePanel(
+        state: Planext4uViewState.error,
+        title: copy(LocationOnboardingText.locationFailure),
+        message: copy(LocationOnboardingText.locationFailureDescription),
+        actionLabel: strings.retry,
+        onAction: onRetry,
+      ),
+      _ => null,
+    };
+    return Planext4uReadingPane(
+      maxWidth: 520,
+      child: ListView(
+        padding: const EdgeInsets.fromLTRB(24, 32, 24, 20),
         children: [
-          const Icon(Icons.location_on_outlined, size: 56),
-          const SizedBox(height: Planext4uSpacing.x4),
-          Text(
-            strings.locationTitle,
-            style: Theme.of(context).textTheme.headlineSmall,
-          ),
-          const SizedBox(height: Planext4uSpacing.x5),
-          Planext4uButton(
-            label: strings.allowLocation,
-            onPressed: onUseCurrent,
-          ),
-          const SizedBox(height: Planext4uSpacing.x3),
-          Planext4uButton(
-            label: strings.chooseManually,
-            kind: Planext4uButtonKind.secondary,
-            onPressed: onChooseManual,
-          ),
+          if (panel != null)
+            panel
+          else ...[
+            const Center(
+              child: Planext4uIconTile(Icons.place_outlined, size: 56),
+            ),
+            const SizedBox(height: Planext4uSpacing.x4),
+            Semantics(
+              header: true,
+              child: Text(
+                strings.locationTitle,
+                textAlign: TextAlign.center,
+                style: Theme.of(context).textTheme.headlineSmall,
+              ),
+            ),
+            const SizedBox(height: Planext4uSpacing.x5),
+            FilledButton.icon(
+              icon: const Icon(Icons.my_location_outlined),
+              onPressed: onUseCurrent,
+              label: Text(strings.allowLocation),
+            ),
+          ],
+          if (!busy && state.status != LocationStatus.unserviceable) ...[
+            const SizedBox(height: Planext4uSpacing.x3),
+            OutlinedButton.icon(
+              icon: const Icon(Icons.edit_location_alt_outlined),
+              onPressed: onChooseManual,
+              label: Text(strings.chooseManually),
+            ),
+          ],
         ],
       ),
     );

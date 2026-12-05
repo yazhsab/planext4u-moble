@@ -1,9 +1,55 @@
+import 'dart:async';
 import 'package:flutter/material.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:planext4u_experience/planext4u_experience.dart';
 
 void main() {
+  test(
+    'a late bootstrap cannot replace a newer published policy snapshot',
+    () async {
+      final remote = ControlledBootstrapRemote(),
+          cache = MemoryBootstrapCache();
+      final c = BootstrapController(
+        remote: remote,
+        cache: cache,
+        platform: MobilePlatform.ios,
+        appVersion: '1.0.0',
+        locale: 'en',
+      );
+      final first = c.load(), second = c.load();
+      remote.responses[1].complete(
+        BootstrapConfig.fromJson({...bootstrapJson(), 'revision': 8}),
+      );
+      await second;
+      remote.responses[0].complete(BootstrapConfig.fromJson(bootstrapJson()));
+      await first;
+      expect(c.state.config.revision, 8);
+      expect(cache.value?.revision, 8);
+      c.dispose();
+    },
+  );
+  test(
+    'a disposed bootstrap cannot publish or cache another account response',
+    () async {
+      final remote = ControlledBootstrapRemote(),
+          cache = MemoryBootstrapCache();
+      final c = BootstrapController(
+        remote: remote,
+        cache: cache,
+        platform: MobilePlatform.ios,
+        appVersion: '1.0.0',
+        locale: 'en',
+      );
+      final work = c.load();
+      c.dispose();
+      remote.responses.single.complete(
+        BootstrapConfig.fromJson(bootstrapJson()),
+      );
+      await work;
+      expect(cache.value, isNull);
+    },
+  );
   test(
     'bootstrap decodes gates, defaults unknown flags off and orders shell data',
     () {
@@ -380,4 +426,18 @@ final class FailingBootstrapRemote implements BootstrapRemote {
     required String appVersion,
     required String locale,
   }) async => throw StateError('offline');
+}
+
+final class ControlledBootstrapRemote implements BootstrapRemote {
+  final responses = <Completer<BootstrapConfig>>[];
+  @override
+  Future<BootstrapConfig> fetch({
+    required MobilePlatform platform,
+    required String appVersion,
+    required String locale,
+  }) {
+    final response = Completer<BootstrapConfig>();
+    responses.add(response);
+    return response.future;
+  }
 }

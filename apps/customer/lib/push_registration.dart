@@ -152,16 +152,25 @@ final class CustomerPushRegistration {
   StreamSubscription<String>? _tokens;
   StreamSubscription<Map<String, String>>? _interactions;
   bool _started = false;
+  bool _disposed = false, _unregisterRequested = false;
+  int _generation = 0;
+  Future<void>? _retryInFlight, _disposeInFlight;
   bool _authorized = false;
   bool _initialInteractionHandled = false;
-  String? _lastToken;
+  String? _lastToken, _queuedToken, _sendingToken, _registeredToken;
+  int _tokenRevision = 0;
+  Future<void>? _registrationInFlight;
   PushRegistrationStatus _status = PushRegistrationStatus.idle;
 
   PushRegistrationStatus get status => _status;
 
+  bool _current(int generation) =>
+      !_disposed && _started && generation == _generation;
+
   Future<void> start() async {
-    if (_started) return;
+    if (_started || _disposed) return;
     _started = true;
+    ++_generation;
     _interactions = _messaging.interactions.listen(
       _handleInteraction,
       onError: (_) {},
@@ -170,61 +179,120 @@ final class CustomerPushRegistration {
   }
 
   Future<void> retry() async {
+    if (_disposed) return;
     if (!_started) return start();
+    final pending = _retryInFlight;
+    if (pending != null) return pending;
+    final operation = _retry(_generation);
+    _retryInFlight = operation;
+    try {
+      await operation;
+    } finally {
+      if (identical(_retryInFlight, operation)) _retryInFlight = null;
+    }
+  }
+
+  Future<void> _retry(int generation) async {
     try {
       if (!_initialInteractionHandled) {
         _initialInteractionHandled = true;
-        _handleInteraction(await _messaging.initialInteraction());
+        final interaction = await _messaging.initialInteraction();
+        if (!_current(generation)) return;
+        _handleInteraction(interaction);
       }
+      if (!_current(generation)) return;
       if (!_authorized) {
         _setStatus(PushRegistrationStatus.requestingPermission);
-        _authorized = await _messaging.authorize();
+        final authorized = await _messaging.authorize();
+        if (!_current(generation)) return;
+        _authorized = authorized;
       }
       if (!_authorized) {
         _setStatus(PushRegistrationStatus.denied);
         return;
       }
-      _tokens ??= _messaging.tokenRefreshes.listen((value) {
-        _lastToken = value;
-        unawaited(_registerSafely(value));
-      }, onError: (_) => _setStatus(PushRegistrationStatus.unavailable));
-      final current = _lastToken ?? await _messaging.token();
+      _tokens ??= _messaging.tokenRefreshes.listen(
+        (value) {
+          if (!_current(generation)) return;
+          ++_tokenRevision;
+          _lastToken = value;
+          unawaited(_registerSafely(value, generation));
+        },
+        onError: (_) {
+          if (_current(generation)) {
+            _setStatus(PushRegistrationStatus.unavailable);
+          }
+        },
+      );
+      final tokenRevision = _tokenRevision;
+      final read = _lastToken ?? await _messaging.token();
+      if (!_current(generation)) return;
+      final current = tokenRevision == _tokenRevision ? read : _lastToken;
       if (current == null || current.isEmpty) {
         _setStatus(PushRegistrationStatus.unavailable);
         return;
       }
       _lastToken = current;
-      await _registerSafely(current);
+      await _registerSafely(current, generation);
     } catch (_) {
-      _setStatus(PushRegistrationStatus.unavailable);
-      // Push is an optional delivery channel. Startup and authentication must
-      // remain usable when Firebase or the notification API is unavailable.
+      if (_current(generation)) _setStatus(PushRegistrationStatus.unavailable);
     }
   }
 
-  Future<void> _registerSafely(String token) async {
-    _setStatus(PushRegistrationStatus.registering);
+  Future<void> _registerSafely(String token, int generation) async {
+    if (!_current(generation)) return;
+    if (_sendingToken == token) return _registrationInFlight;
+    if (_registeredToken == token && _registrationInFlight == null) return;
+    _queuedToken = token;
+    final pending = _registrationInFlight;
+    if (pending != null) return pending;
+    final operation = _drainRegistrations(generation);
+    _registrationInFlight = operation;
     try {
-      await _remote.register(
-        token: token,
-        platform: _platform,
-        locale: _locale,
-      );
-      _setStatus(PushRegistrationStatus.registered);
-    } catch (_) {
-      _setStatus(PushRegistrationStatus.unavailable);
-      // Explicit retry, a token refresh or the next authenticated launch can
-      // retry without exposing the provider token to logs or crash reporting.
+      await operation;
+    } finally {
+      if (identical(_registrationInFlight, operation)) {
+        _registrationInFlight = null;
+      }
+    }
+  }
+
+  Future<void> _drainRegistrations(int generation) async {
+    // Serialize device replacement: a late response for an older token cannot
+    // commit after the latest token's request and restore the older endpoint.
+    while (_current(generation) && _queuedToken != null) {
+      final token = _queuedToken!;
+      _queuedToken = null;
+      _sendingToken = token;
+      _setStatus(PushRegistrationStatus.registering);
+      try {
+        await _remote.register(
+          token: token,
+          platform: _platform,
+          locale: _locale,
+        );
+        if (_current(generation)) {
+          _registeredToken = token;
+          _setStatus(PushRegistrationStatus.registered);
+        }
+      } catch (_) {
+        if (_current(generation)) {
+          _setStatus(PushRegistrationStatus.unavailable);
+        }
+      } finally {
+        _sendingToken = null;
+      }
     }
   }
 
   void _setStatus(PushRegistrationStatus value) {
-    if (_status == value) return;
+    if (_disposed || _status == value) return;
     _status = value;
     onStatusChanged?.call(value);
   }
 
   void _handleInteraction(Map<String, String>? data) {
+    if (_disposed || !_started) return;
     final raw = data?['deep_link'];
     if (raw == null) return;
     final uri = Uri.tryParse(raw);
@@ -238,22 +306,33 @@ final class CustomerPushRegistration {
     _onDeepLink(uri);
   }
 
-  Future<void> dispose({bool unregister = false}) async {
-    await _tokens?.cancel();
-    await _interactions?.cancel();
+  Future<void> _close() async {
+    // Invalidate before the first cancellation await: old permission, token and
+    // initial-message callbacks can never attach another subscription or navigate.
+    _disposed = true;
+    _started = false;
+    ++_generation;
+    final tokens = _tokens, interactions = _interactions;
     _tokens = null;
     _interactions = null;
-    _started = false;
     _authorized = false;
-    _initialInteractionHandled = false;
     _lastToken = null;
-    _setStatus(PushRegistrationStatus.idle);
-    if (unregister) {
+    _queuedToken = null;
+    _registeredToken = null;
+    await Future.wait([
+      if (tokens != null) tokens.cancel(),
+      if (interactions != null) interactions.cancel(),
+    ]);
+  }
+
+  Future<void> dispose({bool unregister = false}) async {
+    await (_disposeInFlight ??= _close());
+    if (unregister && !_unregisterRequested) {
+      _unregisterRequested = true;
       try {
         await _remote.unregister();
       } catch (_) {
-        // Server-side session revocation remains authoritative if this
-        // best-effort device cleanup cannot reach the notification service.
+        /* Server session revocation remains authoritative. */
       }
     }
   }

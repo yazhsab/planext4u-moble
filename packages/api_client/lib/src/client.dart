@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:math';
+import 'dart:typed_data';
 
 import 'cancellation.dart';
 import 'diagnostics.dart';
@@ -51,6 +52,20 @@ final class ApiResponse<T> {
   final String correlationId;
 }
 
+/// A bounded authenticated binary read. Bytes and response headers are never
+/// included in request diagnostics. Artifact ownership/integrity stays with the
+/// calling domain and must be checked before persistence or presentation.
+final class ApiBinaryBody {
+  const ApiBinaryBody({
+    required this.bytes,
+    required this.contentType,
+    required this.contentLength,
+  });
+  final Uint8List bytes;
+  final String? contentType;
+  final int? contentLength;
+}
+
 typedef ApiDelay =
     Future<void> Function(Duration duration, ApiCancellationToken token);
 typedef CorrelationIdFactory = String Function();
@@ -66,6 +81,7 @@ final class ApiClient {
     ApiDelay delay = _cancellableDelay,
     CorrelationIdFactory correlationIdFactory = _newCorrelationId,
     Random? random,
+    bool Function()? isScopeActive,
   }) : baseUrl = _validateBaseUrl(baseUrl),
        _transport = transport,
        _authSession = authSession,
@@ -74,7 +90,8 @@ final class ApiClient {
        _attemptTimeout = attemptTimeout,
        _delay = delay,
        _correlationIdFactory = correlationIdFactory,
-       _random = random ?? Random.secure() {
+       _random = random ?? Random.secure(),
+       _isScopeActive = isScopeActive ?? _alwaysScopeActive {
     if (attemptTimeout <= Duration.zero ||
         attemptTimeout > const Duration(minutes: 1)) {
       throw const FormatException('attemptTimeout is outside the safe range.');
@@ -97,11 +114,73 @@ final class ApiClient {
   final ApiDelay _delay;
   final CorrelationIdFactory _correlationIdFactory;
   final Random _random;
+  final bool Function() _isScopeActive;
 
   Future<ApiResponse<T>> send<T>(
     ApiRequest request,
     T Function(Object? json) decode, {
     ApiCancellationToken? cancellationToken,
+  }) => _send(
+    request,
+    (response) => decode(
+      response.body.isEmpty
+          ? null
+          : jsonDecode(utf8.decode(response.body, allowMalformed: false)),
+    ),
+    cancellationToken: cancellationToken,
+  );
+
+  /// Uses the same scoped authentication, retry and cancellation pipeline as
+  /// JSON requests. Only exact HTTP 200 authenticated GET responses may deliver
+  /// a complete artifact; redirects and partial/accepted responses fail closed.
+  Future<ApiResponse<ApiBinaryBody>> sendBytes(
+    ApiRequest request, {
+    required int maxBytes,
+    Duration timeout = const Duration(seconds: 60),
+    ApiCancellationToken? cancellationToken,
+  }) {
+    if (request.method != 'GET' ||
+        !request.authRequired ||
+        maxBytes < 1 ||
+        maxBytes > 32 << 20 ||
+        timeout <= Duration.zero ||
+        timeout > const Duration(seconds: 60)) {
+      throw const FormatException('Binary download request is invalid.');
+    }
+    return _send(
+      request,
+      (response) {
+        if (response.statusCode != 200 || response.body.length > maxBytes) {
+          throw const FormatException('Binary download is incomplete.');
+        }
+        final length = response.header('Content-Length');
+        final declared = length == null ? null : int.tryParse(length);
+        if (length != null &&
+            (declared == null || declared != response.body.length)) {
+          throw const FormatException('Binary download length is invalid.');
+        }
+        return ApiBinaryBody(
+          bytes: Uint8List.fromList(response.body).asUnmodifiableView(),
+          contentType: response.header('Content-Type'),
+          contentLength: declared,
+        );
+      },
+      cancellationToken: cancellationToken,
+      maxResponseBytes: maxBytes,
+      accept: 'application/octet-stream',
+      timeout: timeout,
+      allowTransportRetry: false,
+    );
+  }
+
+  Future<ApiResponse<T>> _send<T>(
+    ApiRequest request,
+    T Function(TransportResponse response) decode, {
+    ApiCancellationToken? cancellationToken,
+    int? maxResponseBytes,
+    String accept = 'application/json',
+    Duration? timeout,
+    bool allowTransportRetry = true,
   }) async {
     final cancellation = cancellationToken ?? ApiCancellationToken();
     final correlationId = _correlationIdFactory();
@@ -110,6 +189,7 @@ final class ApiClient {
         'Correlation ID factory returned an invalid value.',
       );
     }
+    _requireScope(correlationId);
     if (cancellation.isCancelled) {
       throw ApiCancellationFailure(correlationId: correlationId);
     }
@@ -118,13 +198,15 @@ final class ApiClient {
     Object? lastTransportError;
 
     for (var attempt = 1; attempt <= _retryBudget.maxAttempts; attempt++) {
+      _requireScope(correlationId);
       if (cancellation.isCancelled) {
         throw ApiCancellationFailure(correlationId: correlationId);
       }
       final headers = <String, String>{
-        'Accept': 'application/json',
+        'Accept': accept,
         'X-Correlation-ID': correlationId,
         ...request.headers,
+        if (maxResponseBytes != null) 'Accept-Encoding': 'identity',
       };
       if (body != null) headers['Content-Type'] = 'application/json';
       if (request.idempotencyKey != null) {
@@ -135,12 +217,14 @@ final class ApiClient {
         try {
           token = await _authSession.accessToken();
         } catch (_) {
+          _requireScope(correlationId);
           throw ApiAuthenticationFailure(
             code: 'AUTH_SESSION_UNAVAILABLE',
             message: 'The secure session could not be read.',
             correlationId: correlationId,
           );
         }
+        _requireScope(correlationId);
         if (!_validAccessToken(token)) {
           throw ApiAuthenticationFailure(
             code: 'AUTHENTICATION_REQUIRED',
@@ -155,6 +239,10 @@ final class ApiClient {
       final started = Stopwatch()..start();
       _startDiagnostic(request, attempt, correlationId);
       TransportResponse response;
+      _requireScope(correlationId);
+      if (cancellation.isCancelled) {
+        throw ApiCancellationFailure(correlationId: correlationId);
+      }
       try {
         response = await _transport.send(
           TransportRequest(
@@ -162,11 +250,13 @@ final class ApiClient {
             url: url,
             headers: Map.unmodifiable(headers),
             body: body,
+            maxResponseBytes: maxResponseBytes,
           ),
-          timeout: _attemptTimeout,
+          timeout: timeout ?? _attemptTimeout,
           cancellationToken: cancellation,
         );
       } on TransportCancelledException {
+        _requireScope(correlationId);
         _finishDiagnostic(
           request,
           attempt,
@@ -177,6 +267,7 @@ final class ApiClient {
         );
         throw ApiCancellationFailure(correlationId: correlationId);
       } on TransportTimeoutException catch (error) {
+        _requireScope(correlationId);
         lastTransportError = error;
         _finishDiagnostic(
           request,
@@ -186,7 +277,7 @@ final class ApiClient {
           ApiDiagnosticOutcome.failure,
           null,
         );
-        if (!_mayRetry(request, attempt)) {
+        if (!allowTransportRetry || !_mayRetry(request, attempt)) {
           throw ApiTimeoutFailure(correlationId: correlationId);
         }
         await _waitForRetry(
@@ -196,6 +287,7 @@ final class ApiClient {
         );
         continue;
       } on TransportResponseTooLargeException {
+        _requireScope(correlationId);
         _finishDiagnostic(
           request,
           attempt,
@@ -210,6 +302,7 @@ final class ApiClient {
           correlationId: correlationId,
         );
       } on ApiFailure {
+        _requireScope(correlationId);
         _finishDiagnostic(
           request,
           attempt,
@@ -220,6 +313,7 @@ final class ApiClient {
         );
         rethrow;
       } catch (error) {
+        _requireScope(correlationId);
         lastTransportError = error;
         _finishDiagnostic(
           request,
@@ -229,7 +323,7 @@ final class ApiClient {
           ApiDiagnosticOutcome.failure,
           null,
         );
-        if (!_mayRetry(request, attempt)) {
+        if (!allowTransportRetry || !_mayRetry(request, attempt)) {
           throw ApiTransportFailure(correlationId: correlationId);
         }
         await _waitForRetry(
@@ -240,16 +334,15 @@ final class ApiClient {
         continue;
       }
 
+      _requireScope(correlationId);
       final responseCorrelation = _safeResponseCorrelation(
         response,
         correlationId,
       );
       if (response.statusCode >= 200 && response.statusCode < 300) {
         try {
-          final decodedBody = response.body.isEmpty
-              ? null
-              : jsonDecode(utf8.decode(response.body, allowMalformed: false));
-          final value = decode(decodedBody);
+          final value = decode(response);
+          _requireScope(correlationId);
           _finishDiagnostic(
             request,
             attempt,
@@ -258,12 +351,14 @@ final class ApiClient {
             ApiDiagnosticOutcome.success,
             response.statusCode,
           );
+          _requireScope(correlationId);
           return ApiResponse(
             value: value,
             statusCode: response.statusCode,
             correlationId: responseCorrelation,
           );
         } catch (_) {
+          _requireScope(correlationId);
           _finishDiagnostic(
             request,
             attempt,
@@ -290,6 +385,7 @@ final class ApiClient {
         ApiDiagnosticOutcome.failure,
         response.statusCode,
       );
+      _requireScope(correlationId);
       if (response.statusCode == 401 &&
           request.authRequired &&
           request.canReplay &&
@@ -298,13 +394,16 @@ final class ApiClient {
         refreshed = true;
         var didRefresh = false;
         try {
+          _requireScope(correlationId);
           didRefresh = await _authSession.refresh();
         } catch (_) {
           didRefresh = false;
         }
+        _requireScope(correlationId);
         if (didRefresh) continue;
       }
-      if (_retryableStatus(response.statusCode) &&
+      if (allowTransportRetry &&
+          _retryableStatus(response.statusCode) &&
           failure.retryable &&
           _mayRetry(request, attempt)) {
         await _waitForRetry(
@@ -366,10 +465,29 @@ final class ApiClient {
     ApiCancellationToken cancellation,
     String correlationId,
   ) async {
+    _requireScope(correlationId);
     try {
       await _delay(duration, cancellation);
     } on TransportCancelledException {
+      _requireScope(correlationId);
       throw ApiCancellationFailure(correlationId: correlationId);
+    }
+    _requireScope(correlationId);
+  }
+
+  void _requireScope(String correlationId) {
+    var active = false;
+    try {
+      active = _isScopeActive();
+    } catch (_) {
+      // An unavailable scope authority must fail closed.
+    }
+    if (!active) {
+      throw ApiAuthenticationFailure(
+        code: 'SESSION_CHANGED',
+        message: 'Your session changed. Sign in again to continue.',
+        correlationId: correlationId,
+      );
     }
   }
 
@@ -551,3 +669,5 @@ String _newCorrelationId() {
     (_) => random.nextInt(256),
   ).map((value) => value.toRadixString(16).padLeft(2, '0')).join();
 }
+
+bool _alwaysScopeActive() => true;

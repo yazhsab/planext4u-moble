@@ -73,19 +73,38 @@ void main() {
       );
       await tester.pumpAndSettle();
       expect(find.text('Synthetic Home Services'), findsOneWidget);
-      expect(find.text('APPROVED'), findsOneWidget);
+      expect(find.text('Your business is approved'), findsOneWidget);
       await tester.tap(find.byIcon(Icons.menu));
       await tester.pumpAndSettle();
-      await tester.tap(find.text('Catalog'));
+      await tester.tap(
+        find.descendant(
+          of: find.byType(Drawer),
+          matching: find.text('Catalog'),
+        ),
+      );
       await tester.pumpAndSettle();
-      expect(find.text('Deep cleaning'), findsOneWidget);
+      expect(
+        find.byWidgetPredicate(
+          (widget) => widget is Text && widget.data == 'Deep cleaning',
+        ),
+        findsOneWidget,
+      );
       expect(find.textContaining('Stock 4'), findsOneWidget);
       await tester.tap(find.byIcon(Icons.menu));
       await tester.pumpAndSettle();
-      await tester.tap(find.text('Earnings'));
+      await tester.tap(
+        find.descendant(
+          of: find.byType(Drawer),
+          matching: find.text('Earnings'),
+        ),
+      );
       await tester.pumpAndSettle();
       expect(find.text('₹88.20'), findsWidgets);
-      expect(find.textContaining('settlement-v1'), findsOneWidget);
+      expect(find.text('Earnings history'), findsOneWidget);
+      expect(
+        controller.state.ledger.single.calculationVersion,
+        'settlement-v1',
+      );
       expect(
         remote.evidence,
         containsAllInOrder([

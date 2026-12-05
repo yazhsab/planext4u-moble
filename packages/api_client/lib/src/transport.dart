@@ -10,12 +10,17 @@ final class TransportRequest {
     required this.url,
     required this.headers,
     required this.body,
+    this.maxResponseBytes,
   });
 
   final String method;
   final Uri url;
   final Map<String, String> headers;
   final List<int>? body;
+
+  /// A binary operation may opt into a larger bounded response without raising
+  /// the default JSON limit for unrelated requests. Never exceeds 32 MiB.
+  final int? maxResponseBytes;
 }
 
 final class TransportResponse {
@@ -71,7 +76,10 @@ final class IoApiTransport implements ApiTransport {
         !request.url.isAbsolute ||
         (request.url.scheme != 'http' && request.url.scheme != 'https') ||
         request.url.host.isEmpty ||
-        request.url.userInfo.isNotEmpty) {
+        request.url.userInfo.isNotEmpty ||
+        request.maxResponseBytes != null &&
+            (request.maxResponseBytes! < 1 ||
+                request.maxResponseBytes! > 32 << 20)) {
       throw const FormatException('Transport request is invalid.');
     }
     cancellationToken.throwIfCancelled();
@@ -106,7 +114,9 @@ final class IoApiTransport implements ApiTransport {
         final response = await ioRequest!.close();
         final body = await _readBoundedBody(
           response,
-          maxResponseBytes,
+          response.statusCode == HttpStatus.ok
+              ? request.maxResponseBytes ?? maxResponseBytes
+              : maxResponseBytes,
           cancellationToken,
         );
         if (operation.isCompleted) return;

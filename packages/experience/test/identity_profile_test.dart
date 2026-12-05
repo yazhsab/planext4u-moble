@@ -87,6 +87,17 @@ void main() {
       find.byKey(const ValueKey('identity-profile-display-name')),
       'Customer Updated',
     );
+    await tester.scrollUntilVisible(
+      find.byKey(const ValueKey('save-identity-profile')),
+      250,
+      scrollable: find
+          .descendant(
+            of: find.byKey(const ValueKey('identity-profile-form')),
+            matching: find.byType(Scrollable),
+          )
+          .first,
+    );
+    await tester.pumpAndSettle();
     await tester.tap(find.byKey(const ValueKey('save-identity-profile')));
     await tester.pumpAndSettle();
 

@@ -11,3 +11,7 @@ coverage/
 
 # Local, non-secret developer overrides. Typed compile-time configuration is preferred.
 *.local.json
+
+# Native provider configuration is installed from the protected environment.
+google-services.json
+GoogleService-Info.plist

@@ -1,3 +1,5 @@
+import 'dart:convert';
+
 import 'package:planext4u_core/planext4u_core.dart';
 
 enum IdentityProviderKind {
@@ -215,14 +217,14 @@ final class IdentityAuthentication {
   factory IdentityAuthentication.fromJson(Object? value) {
     final json = _object(value, 'authentication');
     final rolesValue = json['roles'];
-    if (rolesValue is! List<Object?> || rolesValue.isEmpty) {
+    if (rolesValue is! List<Object?> || rolesValue.length > 8) {
       throw const FormatException('Authentication roles are invalid.');
     }
     final roles = rolesValue.map(_roleFromWire).toSet();
     if (roles.length != rolesValue.length) {
       throw const FormatException('Authentication roles are invalid.');
     }
-    return IdentityAuthentication(
+    final result = IdentityAuthentication(
       identityId: _string(json, 'identity_id'),
       tenantId: _string(json, 'tenant_id'),
       country: _country(json, 'country'),
@@ -231,6 +233,10 @@ final class IdentityAuthentication {
       roles: Set.unmodifiable(roles),
       session: IdentityDeviceSession.fromJson(json['session']),
     );
+    if (roles.isEmpty && !result.accountPrivacyCredentialHasBoundClaims) {
+      throw const FormatException('Account privacy credential is invalid.');
+    }
+    return result;
   }
 
   final String identityId;
@@ -240,6 +246,57 @@ final class IdentityAuthentication {
   final IdentityProfile profile;
   final Set<AppRole> roles;
   final IdentityDeviceSession session;
+
+  /// A routing guard for a retained account credential, not client-side
+  /// signature verification or a business role grant. Every privacy request
+  /// is authenticated and scoped again by the backend. Empty current role
+  /// metadata must retain at least one original non-guest JWT claim role;
+  /// issuing a fresh empty-role JWT is outside this contract.
+  bool get accountPrivacyCredentialHasBoundClaims {
+    try {
+      final token = tokens.accessToken;
+      if (token.length > 16384) return false;
+      final parts = token.split('.');
+      if (parts.length != 3 ||
+          parts[2].length < 32 ||
+          !RegExp(r'^[A-Za-z0-9_-]+$').hasMatch(parts[2])) {
+        return false;
+      }
+      final header = jsonDecode(
+        utf8.decode(base64Url.decode(base64Url.normalize(parts[0]))),
+      );
+      final claims = jsonDecode(
+        utf8.decode(base64Url.decode(base64Url.normalize(parts[1]))),
+      );
+      if (header is! Map<String, Object?> ||
+          header['alg'] != 'RS256' ||
+          header['typ'] != 'JWT' ||
+          claims is! Map<String, Object?>) {
+        return false;
+      }
+      final originalRoles = claims['roles'];
+      if (originalRoles is! List<Object?> ||
+          originalRoles.isEmpty ||
+          originalRoles.length > 8 ||
+          originalRoles.any(
+            (r) => !const {'CUSTOMER', 'VENDOR', 'RIDER'}.contains(r),
+          )) {
+        return false;
+      }
+      final expiry = claims['exp'];
+      return claims['sub'] == identityId &&
+          claims['sid'] == session.id &&
+          claims['tenant_id'] == tenantId &&
+          claims['country'] == country &&
+          expiry is int &&
+          expiry == tokens.accessExpiresAt.millisecondsSinceEpoch ~/ 1000 &&
+          claims['acr'] != 'urn:planext4u:loa:guest' &&
+          !(claims['amr'] is List<Object?> &&
+              (claims['amr']! as List<Object?>).contains('guest_session'));
+    } catch (_) {
+      return false;
+    }
+  }
 
   Map<String, Object> toJson() => {
     'identity_id': identityId,

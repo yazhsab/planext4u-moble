@@ -74,6 +74,12 @@ void _validateApplications(List<String> failures) {
       'PrivacyInfo.xcprivacy in Resources',
       '$application iOS resources',
     );
+    _expect(
+      failures,
+      project,
+      'tool/bundle_ios_firebase_config.sh',
+      '$application iOS production Firebase resources',
+    );
   }
 
   final localization = _read('packages/experience/lib/src/localization.dart');
@@ -196,8 +202,15 @@ void _validateAutomation(List<String> failures) {
     'IOS_DISTRIBUTION_CERTIFICATE_B64',
     'MOBILE_ANDROID_FIREBASE_CONFIG_B64',
     'MOBILE_IOS_FIREBASE_CONFIG_B64',
+    'dart run tool/prepare_admob_release.dart',
+    'P4U_ADMOB_ANDROID_APP_ID',
+    'P4U_ADMOB_ANDROID_APPROVED_APP_ID',
+    'P4U_ADMOB_IOS_APP_ID',
+    'P4U_ADMOB_IOS_APPROVED_APP_ID',
+    'AdMob-Protected.xcconfig',
     'flutter build appbundle',
     'flutter build ipa',
+    'cmp -s ios/Runner/GoogleService-Info.plist -',
     '--split-debug-info',
     'actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a',
     'actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02',

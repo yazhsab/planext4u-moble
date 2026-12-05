@@ -6,16 +6,20 @@ import 'package:firebase_auth/firebase_auth.dart';
 import 'package:firebase_core/firebase_core.dart';
 import 'package:flutter/material.dart';
 import 'package:geolocator/geolocator.dart';
+import 'package:planext4u_api_client/planext4u_api_client.dart';
 import 'package:planext4u_config/planext4u_config.dart';
 import 'package:planext4u_core/planext4u_core.dart';
 import 'package:planext4u_design_system/planext4u_design_system.dart';
 import 'package:planext4u_experience/planext4u_experience.dart';
 import 'package:planext4u_identity/planext4u_identity.dart';
+import 'package:planext4u_identity/firebase_identity.dart';
 import 'package:planext4u_observability/planext4u_observability.dart';
-import 'package:planext4u_storage/planext4u_storage.dart';
 import 'package:url_launcher/url_launcher.dart';
 
+import 'duty_end_store.dart';
+import 'pickup_intent_store.dart';
 import 'pod_capture.dart';
+import 'pod_photo_store.dart';
 
 Future<void> main() async {
   final startup = Stopwatch()..start();
@@ -34,7 +38,9 @@ Future<void> main() async {
   );
   final observability = _observability(config.environment);
   _installRuntimeErrorBoundary(observability.runtimeMetrics);
-  final commands = _EncryptedRiderCommandStore();
+  // Startup can continue if cleanup temporarily fails. No code reads the old
+  // record, and the next app launch will attempt both removals again.
+  unawaited(retireLegacyRiderOfflineCommands().catchError((Object _) {}));
   final push = auth == null
       ? null
       : RolePushLifecycle.firebase(
@@ -45,20 +51,42 @@ Future<void> main() async {
   runApp(
     RoleApplicationRuntime<RiderOperationsController>(
       apiBaseUrl: config.apiBaseUrl,
+      country: config.country,
       applicationRole: AppRole.rider,
       environmentLabel: config.environmentLabel,
       development: config.environment == AppEnvironment.development,
       developmentProviderToken: 'synthetic-rider',
       apiDiagnostics: observability.apiDiagnostics,
-      emailProvider: auth == null ? null : _FirebaseEmailProvider(auth),
-      phoneProvider: auth == null ? null : _FirebasePhoneProvider(auth),
+      emailProvider: auth == null ? null : FirebaseEmailProvider(auth),
+      phoneProvider: auth == null ? null : FirebasePhoneProvider(auth),
+      oauthProvider: auth == null ? null : FirebaseOAuthProvider(auth),
       onAuthenticatedSession: push?.start,
       onSessionEnded: push?.end,
-      controllerFactory: (client) => RiderOperationsController(
-        RiderOperationsApi(client),
-        commandStore: commands,
-        locationTracker: GeolocatorRiderLocationTracker(),
-      ),
+      scopedControllerFactory: (client, tenantId, country, identityId) =>
+          RiderOperationsController(
+            RiderOperationsApi(client),
+            pickupIntents: EncryptedRiderPickupIntentStore.platform(
+              tenantId: tenantId,
+              country: country,
+              identityId: identityId,
+            ),
+            completionIntents: EncryptedRiderTaskIntentStore.completionPlatform(
+              tenantId: tenantId,
+              country: country,
+              identityId: identityId,
+            ),
+            endDutyIntents: EncryptedRiderEndDutyIntentStore.platform(
+              tenantId: tenantId,
+              country: country,
+              identityId: identityId,
+            ),
+            photoJournal: EncryptedRiderPodPhotoJournal.platform(
+              tenantId: tenantId,
+              country: country,
+              identityId: identityId,
+            ),
+            locationTracker: GeolocatorRiderLocationTracker(),
+          ),
       authenticatedBuilder:
           (
             context,
@@ -72,6 +100,9 @@ Future<void> main() async {
             appearancePreferences,
             accountPrivacy,
           ) => RiderApp(
+            privateMediaUploads: PrivateMediaScope.of(context),
+            bankVerificationController: PrivateMediaScope.bankOf(context),
+            onboardingDocuments: PrivateMediaScope.documentsOf(context),
             config: config,
             controller: controller,
             grantedRoles: roles,
@@ -137,81 +168,190 @@ void _installRuntimeErrorBoundary(MobileRuntimeMetrics metrics) {
   };
 }
 
-final class GeolocatorRiderLocationTracker implements RiderLocationTracker {
+final class GeolocatorRiderLocationTracker
+    implements RiderLocationFailureTracker {
   StreamSubscription<Position>? _positions;
+  StreamSubscription<ServiceStatus>? _serviceStatus;
+  Future<void>? _starting;
+  Future<void>? _stopping;
+  int _generation = 0;
 
   @override
   Future<void> start(
     Future<void> Function(RiderTrackedPosition position) onPosition,
+  ) => startWithFailureReporting(onPosition, (_) {});
+
+  @override
+  Future<void> startWithFailureReporting(
+    Future<void> Function(RiderTrackedPosition position) onPosition,
+    void Function(RiderLocationException error) onFailure,
+  ) {
+    final pending = _starting;
+    if (pending != null) return pending;
+    if (_positions != null) return Future<void>.value();
+    final generation = ++_generation;
+    late final Future<void> starting;
+    starting = _start(generation, onPosition, onFailure).whenComplete(() {
+      if (identical(_starting, starting)) _starting = null;
+    });
+    return _starting = starting;
+  }
+
+  Future<void> _start(
+    int generation,
+    Future<void> Function(RiderTrackedPosition position) onPosition,
+    void Function(RiderLocationException error) onFailure,
   ) async {
-    if (_positions != null) return;
-    if (!await Geolocator.isLocationServiceEnabled()) {
-      throw const RiderLocationException(
-        RiderLocationIssue.serviceDisabled,
-        'Location services must be enabled before going online.',
-      );
-    }
-    var permission = await Geolocator.checkPermission();
-    if (permission == LocationPermission.denied) {
-      permission = await Geolocator.requestPermission();
-    }
-    if (permission == LocationPermission.deniedForever) {
-      throw const RiderLocationException(
-        RiderLocationIssue.permissionPermanentlyDenied,
-        'Location permission is blocked. Open settings to go on duty.',
-      );
-    }
-    if (permission == LocationPermission.denied) {
-      throw const RiderLocationException(
-        RiderLocationIssue.permissionDenied,
-        'Rider location permission is required while on duty.',
-      );
+    void fail(RiderLocationException issue) {
+      if (generation != _generation) return;
+      unawaited(stop());
+      onFailure(issue);
     }
 
-    final settings = Platform.isAndroid
-        ? AndroidSettings(
-            accuracy: LocationAccuracy.high,
-            distanceFilter: 25,
-            intervalDuration: const Duration(seconds: 15),
-            foregroundNotificationConfig: const ForegroundNotificationConfig(
-              notificationTitle: 'Planext4u rider is on duty',
-              notificationText:
-                  'Location is shared for assignments and delivery safety.',
-              notificationChannelName: 'Rider duty location',
-              setOngoing: true,
-              enableWakeLock: false,
-              enableWifiLock: false,
-            ),
-          )
-        : AppleSettings(
-            accuracy: LocationAccuracy.high,
-            activityType: ActivityType.otherNavigation,
-            distanceFilter: 25,
-            pauseLocationUpdatesAutomatically: true,
-            showBackgroundLocationIndicator: true,
-            allowBackgroundLocationUpdates: true,
+    try {
+      await _stopping;
+      if (generation != _generation) return;
+      final enabled = await Geolocator.isLocationServiceEnabled();
+      if (generation != _generation) return;
+      if (!enabled) throw _serviceDisabled;
+
+      var permission = await Geolocator.checkPermission();
+      if (generation != _generation) return;
+      if (permission == LocationPermission.denied) {
+        permission = await Geolocator.requestPermission();
+        if (generation != _generation) return;
+      }
+      switch (permission) {
+        case LocationPermission.deniedForever:
+          throw const RiderLocationException(
+            RiderLocationIssue.permissionPermanentlyDenied,
+            'Location permission is blocked. Open settings to go on duty.',
           );
-    _positions = Geolocator.getPositionStream(locationSettings: settings)
-        .listen(
-          (position) => unawaited(
-            onPosition(
-              RiderTrackedPosition(
+        case LocationPermission.denied:
+          throw _permissionDenied;
+        case LocationPermission.unableToDetermine:
+          throw _unavailable;
+        case LocationPermission.always:
+        case LocationPermission.whileInUse:
+          break;
+      }
+
+      final serviceStatus = Geolocator.getServiceStatusStream().listen(
+        (status) {
+          if (status == ServiceStatus.disabled) fail(_serviceDisabled);
+        },
+        onError: (Object error) => fail(_locationFailure(error)),
+        onDone: () => fail(_unavailable),
+      );
+      if (generation != _generation) {
+        await _cancel(serviceStatus);
+        return;
+      }
+      _serviceStatus = serviceStatus;
+      final positions =
+          Geolocator.getPositionStream(
+            locationSettings: _locationSettings(),
+          ).listen(
+            (position) {
+              if (generation != _generation) return;
+              final tracked = RiderTrackedPosition(
                 latitude: position.latitude,
                 longitude: position.longitude,
                 accuracyMeters: position.accuracy,
                 capturedAt: position.timestamp,
-              ),
-            ).catchError((_) {}),
-          ),
-          onError: (_) {},
-        );
+              );
+              // The controller owns delivery failures for position updates.
+              unawaited(
+                Future<void>.sync(() => onPosition(tracked)).catchError((_) {}),
+              );
+            },
+            onError: (Object error) => fail(_locationFailure(error)),
+            onDone: () => fail(_unavailable),
+          );
+      if (generation != _generation) {
+        await _cancel(positions);
+        return;
+      }
+      _positions = positions;
+    } catch (error) {
+      if (generation != _generation) return;
+      await stop();
+      throw _locationFailure(error);
+    }
   }
 
   @override
-  Future<void> stop() async {
-    await _positions?.cancel();
+  Future<void> stop() {
+    _generation++;
+    _starting = null;
+    final positions = _positions;
+    final serviceStatus = _serviceStatus;
     _positions = null;
+    _serviceStatus = null;
+    if (positions == null && serviceStatus == null) {
+      return _stopping ?? Future<void>.value();
+    }
+    late final Future<void> stopping;
+    stopping = Future.wait<void>([_cancel(positions), _cancel(serviceStatus)])
+        .then<void>((_) {})
+        .whenComplete(() {
+          if (identical(_stopping, stopping)) _stopping = null;
+        });
+    return _stopping = stopping;
   }
+
+  static Future<void> _cancel<T>(StreamSubscription<T>? subscription) async {
+    try {
+      await subscription?.cancel();
+    } catch (_) {
+      // Platform teardown can fail after the session has already ended.
+    }
+  }
+
+  static const _serviceDisabled = RiderLocationException(
+    RiderLocationIssue.serviceDisabled,
+    'Location services are disabled. Enable them to share rider location.',
+  );
+  static const _permissionDenied = RiderLocationException(
+    RiderLocationIssue.permissionDenied,
+    'Rider location permission is required while on duty.',
+  );
+  static const _unavailable = RiderLocationException(
+    RiderLocationIssue.unavailable,
+    'Rider location is unavailable. Try again when your location is available.',
+  );
+
+  static RiderLocationException _locationFailure(Object error) =>
+      switch (error) {
+        RiderLocationException() => error,
+        LocationServiceDisabledException() => _serviceDisabled,
+        PermissionDeniedException() => _permissionDenied,
+        _ => _unavailable,
+      };
+
+  static LocationSettings _locationSettings() => Platform.isAndroid
+      ? AndroidSettings(
+          accuracy: LocationAccuracy.high,
+          distanceFilter: 25,
+          intervalDuration: const Duration(seconds: 15),
+          foregroundNotificationConfig: const ForegroundNotificationConfig(
+            notificationTitle: 'Planext4u rider is on duty',
+            notificationText:
+                'Location is shared for assignments and delivery safety.',
+            notificationChannelName: 'Rider duty location',
+            setOngoing: true,
+            enableWakeLock: false,
+            enableWifiLock: false,
+          ),
+        )
+      : AppleSettings(
+          accuracy: LocationAccuracy.high,
+          activityType: ActivityType.otherNavigation,
+          distanceFilter: 25,
+          pauseLocationUpdatesAutomatically: true,
+          showBackgroundLocationIndicator: true,
+          allowBackgroundLocationUpdates: true,
+        );
 
   @override
   Future<void> openAppSettings() async {
@@ -227,6 +367,9 @@ final class GeolocatorRiderLocationTracker implements RiderLocationTracker {
 class RiderApp extends StatelessWidget {
   const RiderApp({
     required this.config,
+    this.privateMediaUploads,
+    this.bankVerificationController,
+    this.onboardingDocuments,
     this.controller,
     this.grantedRoles = const {AppRole.rider},
     this.capabilities = const {
@@ -259,6 +402,9 @@ class RiderApp extends StatelessWidget {
   });
 
   final AppConfig config;
+  final PrivateMediaUploads? privateMediaUploads;
+  final BankVerificationController? bankVerificationController;
+  final OnboardingDocumentStore? onboardingDocuments;
   final RiderOperationsController? controller;
   final Set<AppRole> grantedRoles;
   final Set<RoleCapability> capabilities;
@@ -280,11 +426,19 @@ class RiderApp extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    final podCapture = podEvidenceUploader == null
+    final evidenceUploader =
+        podEvidenceUploader ??
+        (privateMediaUploads == null
+            ? null
+            : ApiRiderPodUploader(
+                privateMediaUploads!,
+                photos: controller?.photoJournal,
+              ));
+    final podCapture = evidenceUploader == null
         ? null
         : RiderPodCaptureCoordinator(
             photoSource: podPhotoSource ?? ImagePickerRiderPodPhotoSource(),
-            uploader: podEvidenceUploader!,
+            uploader: evidenceUploader,
           );
     final appearance =
         appearancePreferencesController?.state.preferences ??
@@ -293,9 +447,13 @@ class RiderApp extends StatelessWidget {
       debugShowCheckedModeBanner: false,
       title: 'Planext4u Rider',
       locale: locale ?? appearance.locale,
-      theme: Planext4uTheme.light,
-      darkTheme: Planext4uTheme.dark,
+      theme: Planext4uTheme.forRole(AppRole.rider),
+      darkTheme: Planext4uTheme.forRole(
+        AppRole.rider,
+        brightness: Brightness.dark,
+      ),
       themeMode: appearance.themeMode,
+      localeListResolutionCallback: appLocaleListResolution,
       supportedLocales: Planext4uLocalizations.supportedLocales,
       localizationsDelegates: Planext4uLocalizations.localizationsDelegates,
       builder: (context, child) => Planext4uAdaptiveAppBuilder(
@@ -316,7 +474,32 @@ class RiderApp extends StatelessWidget {
             : (context, destination) => RiderOperationsView(
                 controller: controller!,
                 destination: destination,
-                onboardingProvider: onboardingProvider,
+                onboardingProvider:
+                    onboardingProvider ??
+                    (privateMediaUploads == null
+                        ? null
+                        : PrivateRiderOnboardingProvider(
+                            privateMediaUploads!,
+                            ImagePickerPrivateDocumentSource(context),
+                            documents: onboardingDocuments,
+                            bankProvider: bankVerificationController == null
+                                ? null
+                                : (holderName) async {
+                                    final account =
+                                        await showOnboardingBankVerification(
+                                          context,
+                                          controller:
+                                              bankVerificationController!,
+                                          holderName: holderName,
+                                        );
+                                    if (account == null) {
+                                      throw StateError(
+                                        'Bank verification cancelled.',
+                                      );
+                                    }
+                                    return account.reference;
+                                  },
+                          )),
                 onNavigate: onNavigate,
                 onCapturePhoto: onCapturePhoto ?? podCapture?.capturePhoto,
                 onCaptureSignature:
@@ -333,189 +516,4 @@ class RiderApp extends StatelessWidget {
       ),
     );
   }
-}
-
-final class _EncryptedRiderCommandStore implements RiderCommandStore {
-  _EncryptedRiderCommandStore()
-    : _store = EncryptedRecordStore(
-        records: FileBinaryRecordStore(namespace: 'rider-offline-v1'),
-        keyProvider: PlatformCacheKeyProvider(
-          namespace: 'planext4u.rider.offline.v1',
-        ),
-        namespace: 'rider-offline-v1',
-      );
-
-  static const _key = 'commands';
-  final EncryptedRecordStore _store;
-
-  @override
-  Future<void> enqueue(RiderOfflineCommand command) async {
-    final commands = await pending();
-    if (commands.any((value) => value.commandId == command.commandId)) return;
-    await replace([...commands, command]);
-  }
-
-  @override
-  Future<List<RiderOfflineCommand>> pending() async {
-    final result = await _store.get<List<RiderOfflineCommand>>(_key, (value) {
-      if (value is! List<Object?>) {
-        throw const FormatException('Rider command queue is invalid.');
-      }
-      return value
-          .map((item) {
-            if (item is! Map<String, Object?>) {
-              throw const FormatException('Rider command is invalid.');
-            }
-            final command = RiderOfflineCommand(
-              deviceSequence: item['device_sequence']! as int,
-              commandId: item['command_id']! as String,
-              kind: item['kind']! as String,
-              taskId: item['task_id']! as String,
-              revision: item['revision']! as int,
-              payload: Map<String, Object?>.unmodifiable(
-                item['payload'] as Map<String, Object?>? ?? const {},
-              ),
-            );
-            command.validate();
-            return command;
-          })
-          .toList(growable: false);
-    });
-    return result.value ?? const [];
-  }
-
-  @override
-  Future<void> replace(List<RiderOfflineCommand> commands) async {
-    if (commands.length > RiderCommandQueuePolicy.maxCommands) {
-      throw StateError('Rider offline command queue is full.');
-    }
-    for (final command in commands) {
-      command.validate();
-    }
-    if (commands.isEmpty) {
-      await _store.delete(_key);
-      return;
-    }
-    final now = DateTime.now().toUtc();
-    final ordered = [...commands]
-      ..sort((a, b) => a.deviceSequence.compareTo(b.deviceSequence));
-    await _store.put(
-      _key,
-      ordered.map((value) => value.toJson()).toList(),
-      expiresAt: now.add(const Duration(days: 14)),
-      staleUntil: now.add(const Duration(days: 30)),
-    );
-  }
-}
-
-final class _FirebaseEmailProvider
-    implements EmailIdentityProvider, PasswordRecoveryProvider {
-  const _FirebaseEmailProvider(this._auth);
-  final FirebaseAuth _auth;
-  @override
-  Future<ProviderAssertion> authenticate({
-    required String email,
-    required String secret,
-  }) async {
-    final result = await _auth.signInWithEmailAndPassword(
-      email: email.trim(),
-      password: secret,
-    );
-    final token = await result.user?.getIdToken(true);
-    if (token == null || token.length < 8) {
-      throw const FormatException('Firebase token is unavailable.');
-    }
-    return ProviderAssertion(
-      provider: IdentityProviderKind.firebase,
-      token: token,
-    );
-  }
-
-  @override
-  Future<void> requestPasswordReset({required String email}) =>
-      _auth.sendPasswordResetEmail(email: email.trim());
-}
-
-final class _FirebasePhoneProvider implements PhoneOtpProvider {
-  _FirebasePhoneProvider(this._auth);
-
-  final FirebaseAuth _auth;
-  final Map<String, String> _verificationIds = {};
-
-  @override
-  Future<String> requestCode({required String phoneNumber}) async {
-    if (!PhoneOtpPolicy.isValidPhoneNumber(phoneNumber)) {
-      throw const FormatException('The phone number is invalid.');
-    }
-    final result = Completer<String>();
-    await _auth.verifyPhoneNumber(
-      phoneNumber: phoneNumber.trim(),
-      timeout: const Duration(seconds: 60),
-      verificationCompleted: (credential) async {
-        try {
-          final authenticated = await _auth.signInWithCredential(credential);
-          final assertion = await _firebaseAssertion(authenticated.user);
-          final challenge =
-              'automatic-${DateTime.now().microsecondsSinceEpoch}';
-          _verificationIds[challenge] = 'assertion:${assertion.token}';
-          if (!result.isCompleted) result.complete(challenge);
-        } catch (error, stackTrace) {
-          if (!result.isCompleted) result.completeError(error, stackTrace);
-        }
-      },
-      verificationFailed: (error) {
-        if (!result.isCompleted) result.completeError(error);
-      },
-      codeSent: (verificationId, _) {
-        final challenge = 'phone-${DateTime.now().microsecondsSinceEpoch}';
-        _verificationIds[challenge] = verificationId;
-        if (!result.isCompleted) result.complete(challenge);
-      },
-      codeAutoRetrievalTimeout: (_) {
-        if (!result.isCompleted) {
-          result.completeError(
-            TimeoutException('The verification code timed out.'),
-          );
-        }
-      },
-    );
-    return result.future.timeout(const Duration(seconds: 75));
-  }
-
-  @override
-  Future<ProviderAssertion> verifyCode({
-    required String challengeId,
-    required String code,
-  }) async {
-    if (!PhoneOtpPolicy.isValidCode(code)) {
-      throw const FormatException('The verification code is invalid.');
-    }
-    final verification = _verificationIds.remove(challengeId);
-    if (verification == null) {
-      throw const FormatException('The phone verification has expired.');
-    }
-    if (verification.startsWith('assertion:')) {
-      return ProviderAssertion(
-        provider: IdentityProviderKind.firebase,
-        token: verification.substring('assertion:'.length),
-      );
-    }
-    final credential = PhoneAuthProvider.credential(
-      verificationId: verification,
-      smsCode: code.trim(),
-    );
-    final authenticated = await _auth.signInWithCredential(credential);
-    return _firebaseAssertion(authenticated.user);
-  }
-}
-
-Future<ProviderAssertion> _firebaseAssertion(User? user) async {
-  final token = await user?.getIdToken(true);
-  if (token == null || token.length < 8) {
-    throw const FormatException('Firebase token is unavailable.');
-  }
-  return ProviderAssertion(
-    provider: IdentityProviderKind.firebase,
-    token: token,
-  );
 }
