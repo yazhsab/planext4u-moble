@@ -10,7 +10,7 @@ final class AccountExportDocument {
 
   factory AccountExportDocument.fromJson(Map<String, Object?> source) {
     final version = source['schema_version'];
-    if (version is! int || version < 1 || version > 7) {
+    if (version is! int || version < 1 || version > 8) {
       throw const FormatException('Unsupported account export version.');
     }
     final generatedAt = DateTime.parse(
@@ -363,6 +363,40 @@ final class AccountExportDocument {
         );
       }
       portable['social_profiles'] = portableProfiles;
+    }
+    if (version >= 8) {
+      final sourceComments = source['social_comments'];
+      if (sourceComments is! List || sourceComments.length > 10000) {
+        throw const FormatException('Invalid authored comment export.');
+      }
+      final comments = <Map<String, Object?>>[];
+      final seen = <String>{};
+      for (final raw in sourceComments) {
+        final comment = _object(raw);
+        final id = comment['id'];
+        final country = comment['country'];
+        final body = comment['body'];
+        final status = comment['status'];
+        final created = comment['created_at'];
+        if (id is! String ||
+            !RegExp(r'^[0-9a-fA-F-]{36}$').hasMatch(id) ||
+            !seen.add(id) ||
+            country is! String ||
+            !RegExp(r'^[A-Z]{2}$').hasMatch(country) ||
+            body is! String ||
+            body.runes.isEmpty ||
+            body.runes.length > 1000 ||
+            status is! String ||
+            !{'PUBLISHED', 'REMOVED'}.contains(status) ||
+            created is! String ||
+            DateTime.tryParse(created) == null) {
+          throw const FormatException('Invalid authored comment export.');
+        }
+        comments.add(
+          _project(comment, {'id', 'country', 'body', 'status', 'created_at'}),
+        );
+      }
+      portable['social_comments'] = comments;
     }
     final encoded = jsonEncode(portable);
     if (utf8.encode(encoded).length > 4 * 1024 * 1024) {

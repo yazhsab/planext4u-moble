@@ -27,7 +27,7 @@ void main() {
       expect(transport.requests.single.method, 'GET');
       expect(transport.requests.single.url.path, '/v1/me/data-export');
       expect(transport.requests.single.url.queryParametersAll, {
-        'schema': ['7'],
+        'schema': ['8'],
       });
     },
   );
@@ -307,11 +307,57 @@ void main() {
     );
   });
 
+  test('version eight saves authored comments without thread references', () {
+    final source = _payload()
+      ..['schema_version'] = 8
+      ..['contact_snapshots'] = <Object?>[]
+      ..['deletion_history'] = <Object?>[]
+      ..['vendor_applications'] = <Object?>[]
+      ..['rider_profiles'] = <Object?>[]
+      ..['customer_addresses'] = <Object?>[]
+      ..['social_posts'] = <Object?>[]
+      ..['social_profiles'] = <Object?>[]
+      ..['social_comments'] = [
+        {
+          'id': '12121212-1212-4121-8121-121212121212',
+          'country': 'IN',
+          'body': 'My comment',
+          'status': 'REMOVED',
+          'created_at': '2026-10-25T12:00:00Z',
+          'post_id': 'foreign-private-post',
+          'parent_id': 'foreign-private-parent',
+          'mentions': ['foreign-private-person'],
+          'moderation_reason': 'private-review',
+        },
+      ];
+    final export = AccountDataExport.fromJson(source);
+    expect(export.socialCommentCount, 1);
+    final saved = export.document!.json;
+    expect(saved, contains('My comment'));
+    for (final private in [
+      'foreign-private-post',
+      'foreign-private-parent',
+      'foreign-private-person',
+      'private-review',
+    ]) {
+      expect(saved, isNot(contains(private)));
+    }
+    final invalid = Map<String, Object?>.from(source)
+      ..['social_comments'] = [
+        {
+          ...(source['social_comments']! as List).single
+              as Map<String, Object?>,
+          'body': '',
+        },
+      ];
+    expect(() => AccountDataExport.fromJson(invalid), throwsFormatException);
+  });
+
   test(
     'unsupported versions and malformed or oversized records fail closed',
     () {
       expect(
-        () => AccountDataExport.fromJson(_payload()..['schema_version'] = 8),
+        () => AccountDataExport.fromJson(_payload()..['schema_version'] = 9),
         throwsFormatException,
       );
       expect(
@@ -535,14 +581,15 @@ final class _ExportTransport implements ApiTransport {
         utf8.encode(
           jsonEncode(
             _payload()
-              ..['schema_version'] = 7
+              ..['schema_version'] = 8
               ..['contact_snapshots'] = <Object?>[]
               ..['deletion_history'] = <Object?>[]
               ..['vendor_applications'] = <Object?>[]
               ..['rider_profiles'] = <Object?>[]
               ..['customer_addresses'] = <Object?>[]
               ..['social_posts'] = <Object?>[]
-              ..['social_profiles'] = <Object?>[],
+              ..['social_profiles'] = <Object?>[]
+              ..['social_comments'] = <Object?>[],
           ),
         ),
       ),

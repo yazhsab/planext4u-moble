@@ -112,10 +112,11 @@ class _AccountPrivacyScreenState extends State<AccountPrivacyScreen> {
               Text('${value.customerAddressCount} saved addresses'),
               Text('${value.socialPostCount} authored posts'),
               Text('${value.socialProfileCount} social profiles'),
+              Text('${value.socialCommentCount} authored comments'),
               Text('Generated ${value.generatedAt.toLocal()}'),
               const SizedBox(height: Planext4uSpacing.x3),
               const Text(
-                'Includes your profile, account roles, sessions, consent history, saved addresses, authored posts, your social profile and safe vendor/rider onboarding snapshots across countries. The file lists included and excluded data categories.',
+                'Includes your profile, account roles, sessions, consent history, saved addresses, authored posts and comments, your social profile and safe vendor/rider onboarding snapshots across countries. The file lists included and excluded data categories.',
               ),
               if (value.document != null) ...[
                 const SizedBox(height: Planext4uSpacing.x3),
