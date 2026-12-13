@@ -27,7 +27,7 @@ void main() {
       expect(transport.requests.single.method, 'GET');
       expect(transport.requests.single.url.path, '/v1/me/data-export');
       expect(transport.requests.single.url.queryParametersAll, {
-        'schema': ['6'],
+        'schema': ['7'],
       });
     },
   );
@@ -255,11 +255,63 @@ void main() {
     },
   );
 
+  test('version seven saves only the own social profile fields', () {
+    final source = _payload()
+      ..['schema_version'] = 7
+      ..['contact_snapshots'] = <Object?>[]
+      ..['deletion_history'] = <Object?>[]
+      ..['vendor_applications'] = <Object?>[]
+      ..['rider_profiles'] = <Object?>[]
+      ..['customer_addresses'] = <Object?>[]
+      ..['social_posts'] = <Object?>[]
+      ..['social_profiles'] = [
+        {
+          'country': 'IN',
+          'handle': 'own_profile',
+          'display_name': 'Own profile',
+          'bio': 'My bio',
+          'private': true,
+          'verified': false,
+          'created_at': '2026-10-25T12:00:00Z',
+          'updated_at': '2026-10-25T13:00:00Z',
+          'avatar_asset_id': 'private-avatar-id',
+          'follower_count': 42,
+          'other_profile': 'foreign-secret',
+        },
+      ];
+    final export = AccountDataExport.fromJson(source);
+    expect(export.socialProfileCount, 1);
+    final saved = export.document!.json;
+    expect(saved, contains('My bio'));
+    expect(saved, isNot(contains('private-avatar-id')));
+    expect(saved, isNot(contains('foreign-secret')));
+    expect(saved, isNot(contains('follower_count')));
+    final invalid = Map<String, Object?>.from(source)
+      ..['social_profiles'] = [
+        {
+          ...(source['social_profiles']! as List).single
+              as Map<String, Object?>,
+          'private': 'yes',
+        },
+      ];
+    expect(() => AccountDataExport.fromJson(invalid), throwsFormatException);
+    expect(
+      () => AccountDataExport.fromJson(
+        Map<String, Object?>.from(source)
+          ..['social_profiles'] = [
+            ...(source['social_profiles']! as List),
+            ...(source['social_profiles']! as List),
+          ],
+      ),
+      throwsFormatException,
+    );
+  });
+
   test(
     'unsupported versions and malformed or oversized records fail closed',
     () {
       expect(
-        () => AccountDataExport.fromJson(_payload()..['schema_version'] = 7),
+        () => AccountDataExport.fromJson(_payload()..['schema_version'] = 8),
         throwsFormatException,
       );
       expect(
@@ -483,13 +535,14 @@ final class _ExportTransport implements ApiTransport {
         utf8.encode(
           jsonEncode(
             _payload()
-              ..['schema_version'] = 6
+              ..['schema_version'] = 7
               ..['contact_snapshots'] = <Object?>[]
               ..['deletion_history'] = <Object?>[]
               ..['vendor_applications'] = <Object?>[]
               ..['rider_profiles'] = <Object?>[]
               ..['customer_addresses'] = <Object?>[]
-              ..['social_posts'] = <Object?>[],
+              ..['social_posts'] = <Object?>[]
+              ..['social_profiles'] = <Object?>[],
           ),
         ),
       ),

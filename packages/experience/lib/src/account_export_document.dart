@@ -10,7 +10,7 @@ final class AccountExportDocument {
 
   factory AccountExportDocument.fromJson(Map<String, Object?> source) {
     final version = source['schema_version'];
-    if (version is! int || version < 1 || version > 6) {
+    if (version is! int || version < 1 || version > 7) {
       throw const FormatException('Unsupported account export version.');
     }
     final generatedAt = DateTime.parse(
@@ -316,6 +316,53 @@ final class AccountExportDocument {
         });
       }
       portable['social_posts'] = posts;
+    }
+    if (version >= 7) {
+      final profiles = source['social_profiles'];
+      if (profiles is! List || profiles.length > 1) {
+        throw const FormatException('Invalid own social profile export.');
+      }
+      final portableProfiles = <Map<String, Object?>>[];
+      for (final raw in profiles) {
+        final profile = _object(raw);
+        final country = profile['country'];
+        final handle = profile['handle'];
+        final name = profile['display_name'];
+        final bio = profile['bio'];
+        final created = profile['created_at'];
+        final updated = profile['updated_at'];
+        final createdAt = created is String ? DateTime.tryParse(created) : null;
+        final updatedAt = updated is String ? DateTime.tryParse(updated) : null;
+        if (country is! String ||
+            !RegExp(r'^[A-Z]{2}$').hasMatch(country) ||
+            handle is! String ||
+            !RegExp(r'^[a-z0-9_]{3,30}$').hasMatch(handle) ||
+            name is! String ||
+            name.runes.length < 2 ||
+            name.runes.length > 200 ||
+            bio is! String ||
+            bio.runes.length > 5000 ||
+            profile['private'] is! bool ||
+            profile['verified'] is! bool ||
+            createdAt == null ||
+            updatedAt == null ||
+            updatedAt.isBefore(createdAt)) {
+          throw const FormatException('Invalid own social profile export.');
+        }
+        portableProfiles.add(
+          _project(profile, {
+            'country',
+            'handle',
+            'display_name',
+            'bio',
+            'private',
+            'verified',
+            'created_at',
+            'updated_at',
+          }),
+        );
+      }
+      portable['social_profiles'] = portableProfiles;
     }
     final encoded = jsonEncode(portable);
     if (utf8.encode(encoded).length > 4 * 1024 * 1024) {
