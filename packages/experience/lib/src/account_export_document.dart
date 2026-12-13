@@ -10,11 +10,7 @@ final class AccountExportDocument {
 
   factory AccountExportDocument.fromJson(Map<String, Object?> source) {
     final version = source['schema_version'];
-    if (version != 1 &&
-        version != 2 &&
-        version != 3 &&
-        version != 4 &&
-        version != 5) {
+    if (version is! int || version < 1 || version > 6) {
       throw const FormatException('Unsupported account export version.');
     }
     final generatedAt = DateTime.parse(
@@ -70,7 +66,7 @@ final class AccountExportDocument {
       ...consentFields,
       'country',
     });
-    if (version == 2 || version == 3 || version == 4 || version == 5) {
+    if (version >= 2) {
       final snapshots = _records(source['contact_snapshots'], {
         'country',
         'revision',
@@ -99,7 +95,7 @@ final class AccountExportDocument {
       }
       portable['contact_snapshots'] = snapshots;
     }
-    if (version == 3 || version == 4 || version == 5) {
+    if (version >= 3) {
       final history = _records(source['deletion_history'], {
         'id',
         'status',
@@ -149,7 +145,7 @@ final class AccountExportDocument {
             .toList(growable: false);
       }
     }
-    if (version == 4 || version == 5) {
+    if (version >= 4) {
       final vendor = _records(source['vendor_applications'], {
         'country',
         'revision',
@@ -201,7 +197,7 @@ final class AccountExportDocument {
       }
       portable['rider_profiles'] = rider;
     }
-    if (version == 5) {
+    if (version >= 5) {
       final addresses = _records(source['customer_addresses'], {
         'id',
         'country',
@@ -267,6 +263,59 @@ final class AccountExportDocument {
         }
       }
       portable['customer_addresses'] = addresses;
+    }
+    if (version >= 6) {
+      final sourcePosts = source['social_posts'];
+      if (sourcePosts is! List || sourcePosts.length > 10000) {
+        throw const FormatException('Invalid authored post export.');
+      }
+      final posts = <Map<String, Object?>>[];
+      final seen = <String>{};
+      for (final raw in sourcePosts) {
+        final post = _object(raw);
+        final id = post['id'];
+        final country = post['country'];
+        final revision = post['revision'];
+        final body = post['body'];
+        final status = post['status'];
+        final hashtags = post['hashtags'];
+        final created = post['created_at'];
+        final updated = post['updated_at'];
+        final createdAt = created is String ? DateTime.tryParse(created) : null;
+        final updatedAt = updated is String ? DateTime.tryParse(updated) : null;
+        if (id is! String ||
+            !RegExp(r'^[0-9a-fA-F-]{36}$').hasMatch(id) ||
+            !seen.add(id) ||
+            country is! String ||
+            !RegExp(r'^[A-Z]{2}$').hasMatch(country) ||
+            revision is! int ||
+            revision < 1 ||
+            body is! String ||
+            body.runes.length > 5000 ||
+            status is! String ||
+            !{'PUBLISHED', 'PENDING_REVIEW', 'REMOVED'}.contains(status) ||
+            hashtags is! List ||
+            hashtags.length > 100 ||
+            hashtags.any((tag) => tag is! String || tag.runes.length > 128) ||
+            createdAt == null ||
+            updatedAt == null ||
+            updatedAt.isBefore(createdAt)) {
+          throw const FormatException('Invalid authored post export.');
+        }
+        posts.add({
+          ..._project(post, {
+            'id',
+            'country',
+            'revision',
+            'body',
+            'status',
+            'created_at',
+            'updated_at',
+          }),
+          'hashtags': List<String>.unmodifiable(hashtags.cast<String>()),
+        });
+      }
+      portable['social_posts'] = posts;
     }
     final encoded = jsonEncode(portable);
     if (utf8.encode(encoded).length > 4 * 1024 * 1024) {

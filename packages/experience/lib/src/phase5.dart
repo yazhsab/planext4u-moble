@@ -589,6 +589,7 @@ final class AccountDataExport {
     this.vendorApplicationCount = 0,
     this.riderProfileCount = 0,
     this.customerAddressCount = 0,
+    this.socialPostCount = 0,
   });
   factory AccountDataExport.fromJson(Object? value) {
     final json = _object(value, 'account data export');
@@ -599,15 +600,23 @@ final class AccountDataExport {
       consentCount: _list(json, 'consents').length,
       consentHistoryCount: _list(json, 'consent_history').length,
       vendorApplicationCount:
-          json['schema_version'] == 4 || json['schema_version'] == 5
+          json['schema_version'] == 4 ||
+              json['schema_version'] == 5 ||
+              json['schema_version'] == 6
           ? _list(json, 'vendor_applications').length
           : 0,
       riderProfileCount:
-          json['schema_version'] == 4 || json['schema_version'] == 5
+          json['schema_version'] == 4 ||
+              json['schema_version'] == 5 ||
+              json['schema_version'] == 6
           ? _list(json, 'rider_profiles').length
           : 0,
-      customerAddressCount: json['schema_version'] == 5
+      customerAddressCount:
+          json['schema_version'] == 5 || json['schema_version'] == 6
           ? _list(json, 'customer_addresses').length
+          : 0,
+      socialPostCount: json['schema_version'] == 6
+          ? _list(json, 'social_posts').length
           : 0,
       document: AccountExportDocument.fromJson(json),
     );
@@ -616,7 +625,10 @@ final class AccountDataExport {
   final String identityId;
   final int sessionCount, consentCount;
   final int consentHistoryCount;
-  final int vendorApplicationCount, riderProfileCount, customerAddressCount;
+  final int vendorApplicationCount,
+      riderProfileCount,
+      customerAddressCount,
+      socialPostCount;
   final AccountExportDocument? document;
 }
 
@@ -1048,7 +1060,7 @@ final class Phase5Api implements Phase5Remote {
     '/v1/me/data-export',
     AccountDataExport.fromJson,
     query: const {
-      'schema': ['5'],
+      'schema': ['6'],
     },
   );
 

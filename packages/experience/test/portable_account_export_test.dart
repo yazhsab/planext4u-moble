@@ -27,7 +27,7 @@ void main() {
       expect(transport.requests.single.method, 'GET');
       expect(transport.requests.single.url.path, '/v1/me/data-export');
       expect(transport.requests.single.url.queryParametersAll, {
-        'schema': ['5'],
+        'schema': ['6'],
       });
     },
   );
@@ -212,10 +212,54 @@ void main() {
   });
 
   test(
+    'version six saves authored posts without private moderation fields',
+    () {
+      final source = _payload()
+        ..['schema_version'] = 6
+        ..['contact_snapshots'] = <Object?>[]
+        ..['deletion_history'] = <Object?>[]
+        ..['vendor_applications'] = <Object?>[]
+        ..['rider_profiles'] = <Object?>[]
+        ..['customer_addresses'] = <Object?>[]
+        ..['social_posts'] = [
+          {
+            'id': '15151515-1515-4151-8151-151515151515',
+            'country': 'IN',
+            'revision': 2,
+            'body': 'My post',
+            'hashtags': ['launch'],
+            'status': 'PUBLISHED',
+            'created_at': '2026-10-25T12:00:00Z',
+            'updated_at': '2026-10-25T13:00:00Z',
+            'moderation_reason': 'private-moderation-note',
+            'media_asset_ids': ['private-media-id'],
+          },
+        ];
+      final export = AccountDataExport.fromJson(source);
+      expect(export.socialPostCount, 1);
+      final saved = export.document!.json;
+      expect(saved, contains('My post'));
+      expect(saved, contains('launch'));
+      expect(saved, isNot(contains('private-moderation-note')));
+      expect(saved, isNot(contains('private-media-id')));
+      final invalid = Map<String, Object?>.from(source)
+        ..['social_posts'] = [
+          {
+            ...(source['social_posts']! as List).single as Map<String, Object?>,
+            'hashtags': [
+              <String, String>{'private': 'unexpected'},
+            ],
+          },
+        ];
+      expect(() => AccountDataExport.fromJson(invalid), throwsFormatException);
+    },
+  );
+
+  test(
     'unsupported versions and malformed or oversized records fail closed',
     () {
       expect(
-        () => AccountDataExport.fromJson(_payload()..['schema_version'] = 6),
+        () => AccountDataExport.fromJson(_payload()..['schema_version'] = 7),
         throwsFormatException,
       );
       expect(
@@ -355,7 +399,10 @@ void main() {
         documentExporter: saver,
       );
       await tester.pumpWidget(
-        MaterialApp(home: AccountPrivacyScreen(controller: controller)),
+        MaterialApp(
+          theme: ThemeData(splashFactory: NoSplash.splashFactory),
+          home: AccountPrivacyScreen(controller: controller),
+        ),
       );
       await tester.scrollUntilVisible(
         find.byKey(const ValueKey('export-account-data')),
@@ -436,12 +483,13 @@ final class _ExportTransport implements ApiTransport {
         utf8.encode(
           jsonEncode(
             _payload()
-              ..['schema_version'] = 5
+              ..['schema_version'] = 6
               ..['contact_snapshots'] = <Object?>[]
               ..['deletion_history'] = <Object?>[]
               ..['vendor_applications'] = <Object?>[]
               ..['rider_profiles'] = <Object?>[]
-              ..['customer_addresses'] = <Object?>[],
+              ..['customer_addresses'] = <Object?>[]
+              ..['social_posts'] = <Object?>[],
           ),
         ),
       ),
