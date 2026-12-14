@@ -592,6 +592,8 @@ final class AccountDataExport {
     this.socialPostCount = 0,
     this.socialProfileCount = 0,
     this.socialCommentCount = 0,
+    this.socialSentMessageCount = 0,
+    this.socialEphemeralCaptionCount = 0,
   });
   factory AccountDataExport.fromJson(Object? value) {
     final json = _object(value, 'account data export');
@@ -606,7 +608,8 @@ final class AccountDataExport {
               json['schema_version'] == 5 ||
               json['schema_version'] == 6 ||
               json['schema_version'] == 7 ||
-              json['schema_version'] == 8
+              json['schema_version'] == 8 ||
+              json['schema_version'] == 9
           ? _list(json, 'vendor_applications').length
           : 0,
       riderProfileCount:
@@ -614,28 +617,40 @@ final class AccountDataExport {
               json['schema_version'] == 5 ||
               json['schema_version'] == 6 ||
               json['schema_version'] == 7 ||
-              json['schema_version'] == 8
+              json['schema_version'] == 8 ||
+              json['schema_version'] == 9
           ? _list(json, 'rider_profiles').length
           : 0,
       customerAddressCount:
           json['schema_version'] == 5 ||
               json['schema_version'] == 6 ||
               json['schema_version'] == 7 ||
-              json['schema_version'] == 8
+              json['schema_version'] == 8 ||
+              json['schema_version'] == 9
           ? _list(json, 'customer_addresses').length
           : 0,
       socialPostCount:
           json['schema_version'] == 6 ||
               json['schema_version'] == 7 ||
-              json['schema_version'] == 8
+              json['schema_version'] == 8 ||
+              json['schema_version'] == 9
           ? _list(json, 'social_posts').length
           : 0,
       socialProfileCount:
-          json['schema_version'] == 7 || json['schema_version'] == 8
+          json['schema_version'] == 7 ||
+              json['schema_version'] == 8 ||
+              json['schema_version'] == 9
           ? _list(json, 'social_profiles').length
           : 0,
-      socialCommentCount: json['schema_version'] == 8
+      socialCommentCount:
+          json['schema_version'] == 8 || json['schema_version'] == 9
           ? _list(json, 'social_comments').length
+          : 0,
+      socialSentMessageCount: json['schema_version'] == 9
+          ? _list(json, 'social_sent_messages').length
+          : 0,
+      socialEphemeralCaptionCount: json['schema_version'] == 9
+          ? _list(json, 'social_ephemeral_captions').length
           : 0,
       document: AccountExportDocument.fromJson(json),
     );
@@ -650,6 +665,8 @@ final class AccountDataExport {
       socialPostCount;
   final int socialProfileCount;
   final int socialCommentCount;
+  final int socialSentMessageCount;
+  final int socialEphemeralCaptionCount;
   final AccountExportDocument? document;
 }
 
@@ -1081,7 +1098,7 @@ final class Phase5Api implements Phase5Remote {
     '/v1/me/data-export',
     AccountDataExport.fromJson,
     query: const {
-      'schema': ['8'],
+      'schema': ['9'],
     },
   );
 

@@ -10,7 +10,7 @@ final class AccountExportDocument {
 
   factory AccountExportDocument.fromJson(Map<String, Object?> source) {
     final version = source['schema_version'];
-    if (version is! int || version < 1 || version > 8) {
+    if (version is! int || version < 1 || version > 9) {
       throw const FormatException('Unsupported account export version.');
     }
     final generatedAt = DateTime.parse(
@@ -397,6 +397,87 @@ final class AccountExportDocument {
         );
       }
       portable['social_comments'] = comments;
+    }
+    if (version >= 9) {
+      final sourceMessages = source['social_sent_messages'];
+      if (sourceMessages is! List || sourceMessages.length > 10000) {
+        throw const FormatException('Invalid sent message export.');
+      }
+      final messages = <Map<String, Object?>>[];
+      final seenMessages = <String>{};
+      for (final raw in sourceMessages) {
+        final message = _object(raw);
+        final id = message['id'];
+        final country = message['country'];
+        final body = message['body'];
+        final status = message['status'];
+        final created = message['created_at'];
+        if (id is! String ||
+            !RegExp(r'^[0-9a-fA-F-]{36}$').hasMatch(id) ||
+            !seenMessages.add(id) ||
+            country is! String ||
+            !RegExp(r'^[A-Z]{2}$').hasMatch(country) ||
+            body is! String ||
+            body.runes.length > 4000 ||
+            status is! String ||
+            !{'DELIVERED', 'READ', 'REMOVED'}.contains(status) ||
+            created is! String ||
+            DateTime.tryParse(created) == null) {
+          throw const FormatException('Invalid sent message export.');
+        }
+        messages.add(
+          _project(message, {'id', 'country', 'body', 'status', 'created_at'}),
+        );
+      }
+      portable['social_sent_messages'] = messages;
+
+      final sourceCaptions = source['social_ephemeral_captions'];
+      if (sourceCaptions is! List || sourceCaptions.length > 10000) {
+        throw const FormatException('Invalid story/reel caption export.');
+      }
+      final captions = <Map<String, Object?>>[];
+      final seenCaptions = <String>{};
+      for (final raw in sourceCaptions) {
+        final caption = _object(raw);
+        final id = caption['id'];
+        final country = caption['country'];
+        final kind = caption['kind'];
+        final body = caption['caption'];
+        final status = caption['status'];
+        final expires = caption['expires_at'];
+        final created = caption['created_at'];
+        if (id is! String ||
+            !RegExp(r'^[0-9a-fA-F-]{36}$').hasMatch(id) ||
+            !seenCaptions.add(id) ||
+            country is! String ||
+            !RegExp(r'^[A-Z]{2}$').hasMatch(country) ||
+            kind is! String ||
+            !{'STORY', 'REEL'}.contains(kind) ||
+            body is! String ||
+            body.runes.length > 1000 ||
+            status is! String ||
+            !{'PUBLISHED', 'EXPIRED', 'TOMBSTONED'}.contains(status) ||
+            caption['highlighted'] is! bool ||
+            expires is! String ||
+            DateTime.tryParse(expires) == null ||
+            created is! String ||
+            DateTime.tryParse(created) == null) {
+          throw const FormatException('Invalid story/reel caption export.');
+        }
+        captions.add(
+          _project(caption, {
+            'id',
+            'country',
+            'kind',
+            'caption',
+            'status',
+            'highlighted',
+            'expires_at',
+            'created_at',
+          }),
+        );
+      }
+      portable['social_ephemeral_captions'] = captions;
     }
     final encoded = jsonEncode(portable);
     if (utf8.encode(encoded).length > 4 * 1024 * 1024) {

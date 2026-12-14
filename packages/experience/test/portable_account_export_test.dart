@@ -27,7 +27,7 @@ void main() {
       expect(transport.requests.single.method, 'GET');
       expect(transport.requests.single.url.path, '/v1/me/data-export');
       expect(transport.requests.single.url.queryParametersAll, {
-        'schema': ['8'],
+        'schema': ['9'],
       });
     },
   );
@@ -354,10 +354,76 @@ void main() {
   });
 
   test(
+    'version nine saves authored communication text without recipients or media',
+    () {
+      final source = _payload()
+        ..['schema_version'] = 9
+        ..['contact_snapshots'] = <Object?>[]
+        ..['deletion_history'] = <Object?>[]
+        ..['vendor_applications'] = <Object?>[]
+        ..['rider_profiles'] = <Object?>[]
+        ..['customer_addresses'] = <Object?>[]
+        ..['social_posts'] = <Object?>[]
+        ..['social_profiles'] = <Object?>[]
+        ..['social_comments'] = <Object?>[]
+        ..['social_sent_messages'] = [
+          {
+            'id': '51515151-5151-4515-8515-515151515151',
+            'country': 'IN',
+            'body': 'My sent text',
+            'status': 'READ',
+            'created_at': '2026-10-25T12:00:00Z',
+            'conversation_id': 'foreign-conversation',
+            'recipient_id': 'foreign-recipient',
+            'voice_media_job_id': 'private-voice',
+          },
+        ]
+        ..['social_ephemeral_captions'] = [
+          {
+            'id': '52525252-5252-4525-8525-525252525252',
+            'country': 'IN',
+            'kind': 'REEL',
+            'caption': 'My reel caption',
+            'status': 'EXPIRED',
+            'highlighted': false,
+            'expires_at': '2026-10-26T12:00:00Z',
+            'created_at': '2026-10-25T12:00:00Z',
+            'media_asset_id': 'private-media',
+            'viewer_ids': ['foreign-viewer'],
+          },
+        ];
+      final export = AccountDataExport.fromJson(source);
+      expect(export.socialSentMessageCount, 1);
+      expect(export.socialEphemeralCaptionCount, 1);
+      final saved = export.document!.json;
+      expect(saved, contains('My sent text'));
+      expect(saved, contains('My reel caption'));
+      for (final private in [
+        'foreign-conversation',
+        'foreign-recipient',
+        'private-voice',
+        'private-media',
+        'foreign-viewer',
+      ]) {
+        expect(saved, isNot(contains(private)));
+      }
+      final invalid = Map<String, Object?>.from(source)
+        ..['social_ephemeral_captions'] = [
+          {
+            ...(source['social_ephemeral_captions']! as List).single
+                as Map<String, Object?>,
+            'kind': 'UNKNOWN',
+          },
+        ];
+      expect(() => AccountDataExport.fromJson(invalid), throwsFormatException);
+    },
+  );
+
+  test(
     'unsupported versions and malformed or oversized records fail closed',
     () {
       expect(
-        () => AccountDataExport.fromJson(_payload()..['schema_version'] = 9),
+        () => AccountDataExport.fromJson(_payload()..['schema_version'] = 10),
         throwsFormatException,
       );
       expect(
@@ -581,7 +647,7 @@ final class _ExportTransport implements ApiTransport {
         utf8.encode(
           jsonEncode(
             _payload()
-              ..['schema_version'] = 8
+              ..['schema_version'] = 9
               ..['contact_snapshots'] = <Object?>[]
               ..['deletion_history'] = <Object?>[]
               ..['vendor_applications'] = <Object?>[]
@@ -589,7 +655,9 @@ final class _ExportTransport implements ApiTransport {
               ..['customer_addresses'] = <Object?>[]
               ..['social_posts'] = <Object?>[]
               ..['social_profiles'] = <Object?>[]
-              ..['social_comments'] = <Object?>[],
+              ..['social_comments'] = <Object?>[]
+              ..['social_sent_messages'] = <Object?>[]
+              ..['social_ephemeral_captions'] = <Object?>[],
           ),
         ),
       ),
