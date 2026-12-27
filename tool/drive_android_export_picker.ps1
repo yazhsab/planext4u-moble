@@ -107,11 +107,15 @@ try {
       if($LASTEXITCODE -ne 0){throw 'The saved document could not be read independently from Downloads.'}
       $json=Get-Content -LiteralPath $privateFile -Raw -Encoding utf8
       $value=$json|ConvertFrom-Json
-      if($value.schema_version -ne 3 -or -not $value.identity_id -or $value.consent_history.Count -lt 1 -or $value.coverage.excluded.Count -lt 1 -or $null -eq $value.contact_snapshots -or $null -eq $value.deletion_history -or $value.coverage.included -notcontains 'identity.deletion_history' -or $value.coverage.excluded -contains 'deletion_history'){throw 'The independently saved JSON lacks version, identity history or explicit coverage.'}
+      if($value.schema_version -ne 10 -or -not $value.identity_id -or $value.consent_history.Count -lt 1 -or $value.coverage.excluded.Count -lt 1 -or $null -eq $value.contact_snapshots -or $null -eq $value.deletion_history -or $null -eq $value.social_posts -or $null -eq $value.social_profiles -or $null -eq $value.social_comments -or $null -eq $value.social_sent_messages -or $null -eq $value.social_ephemeral_captions -or $null -eq $value.social_collections -or $value.coverage.included -notcontains 'identity.deletion_history' -or $value.coverage.included -notcontains 'social.own_collection_names' -or $value.coverage.excluded -notcontains 'social_collection_post_links_and_other_authors' -or $value.coverage.excluded -contains 'deletion_history'){throw 'The independently saved JSON lacks schema 10 identity/social coverage.'}
       if($json -match '"(access_token|refresh_token|provider_subject|device_id|refresh_digest|phone_hash|key_id|request_hash)"\s*:'){throw 'The saved document contains a prohibited credential/device field.'}
       foreach($request in $value.deletion_history){
         $fields=@($request.PSObject.Properties.Name | Sort-Object)
         if(($fields -join ',') -ne 'effective_at,id,reason,requested_at,status' -or $request.status -notin @('SCHEDULED','CANCELLED','COMPLETED')){throw 'The saved deletion history contains unsupported fields or status.'}
+      }
+      foreach($collection in $value.social_collections){
+        $fields=@($collection.PSObject.Properties.Name | Sort-Object)
+        if(($fields -join ',') -ne 'country,created_at,id,name,updated_at' -or [string]::IsNullOrWhiteSpace($collection.name)){throw 'The saved social collection contains unsupported fields or an empty name.'}
       }
       $report.checks+=@{id='independent-document-readback';result='PASSED'}
       $report.file_name=$fileName
@@ -120,6 +124,7 @@ try {
       $report.consent_history_records=$value.consent_history.Count
       $report.schema_version=$value.schema_version
       $report.deletion_history_records=$value.deletion_history.Count
+      $report.social_collection_records=$value.social_collections.Count
     }
     Save-PickerReport
   }
