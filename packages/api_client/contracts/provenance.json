@@ -21,7 +21,7 @@
   "support_contract_path": "api/openapi/support.openapi.json",
   "support_contract_sha256": "5b0ab50fe69d3f92ddc644ab31f4d80d19dc7363db5995e1aca5193b5f05da01",
   "identity_contract_path": "api/openapi/identity.openapi.json",
-  "identity_contract_sha256": "cb4aed8934fc23f27d59dab71b7acf5e77d2c46753c7847c03d97d3bdac5b60e",
+  "identity_contract_sha256": "7d907ec3f11794035bf23898d32e1deb725fc2b6cf62088147744aff8eaf91e4",
   "configuration_contract_path": "api/openapi/configuration.openapi.json",
   "configuration_contract_sha256": "65e5ffd58fd5db61ba249efbee07107620ebc934afc2fb017b951dad7946a5b0",
   "checkout_quote_fixture_path": "api/fixtures/checkout_quote.json",

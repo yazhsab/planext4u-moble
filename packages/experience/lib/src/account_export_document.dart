@@ -10,7 +10,7 @@ final class AccountExportDocument {
 
   factory AccountExportDocument.fromJson(Map<String, Object?> source) {
     final version = source['schema_version'];
-    if (version is! int || version < 1 || version > 9) {
+    if (version is! int || version < 1 || version > 10) {
       throw const FormatException('Unsupported account export version.');
     }
     final generatedAt = DateTime.parse(
@@ -478,6 +478,47 @@ final class AccountExportDocument {
         );
       }
       portable['social_ephemeral_captions'] = captions;
+    }
+    if (version >= 10) {
+      final sourceCollections = source['social_collections'];
+      if (sourceCollections is! List || sourceCollections.length > 10000) {
+        throw const FormatException('Invalid social collection export.');
+      }
+      final collections = <Map<String, Object?>>[];
+      final seen = <String>{};
+      for (final raw in sourceCollections) {
+        final collection = _object(raw);
+        final id = collection['id'];
+        final country = collection['country'];
+        final name = collection['name'];
+        final created = collection['created_at'];
+        final updated = collection['updated_at'];
+        final createdAt = created is String ? DateTime.tryParse(created) : null;
+        final updatedAt = updated is String ? DateTime.tryParse(updated) : null;
+        if (id is! String ||
+            !RegExp(r'^[0-9a-fA-F-]{36}$').hasMatch(id) ||
+            !seen.add(id) ||
+            country is! String ||
+            !RegExp(r'^[A-Z]{2}$').hasMatch(country) ||
+            name is! String ||
+            name.runes.length < 2 ||
+            name.runes.length > 80 ||
+            createdAt == null ||
+            updatedAt == null ||
+            updatedAt.isBefore(createdAt)) {
+          throw const FormatException('Invalid social collection export.');
+        }
+        collections.add(
+          _project(collection, {
+            'id',
+            'country',
+            'name',
+            'created_at',
+            'updated_at',
+          }),
+        );
+      }
+      portable['social_collections'] = collections;
     }
     final encoded = jsonEncode(portable);
     if (utf8.encode(encoded).length > 4 * 1024 * 1024) {

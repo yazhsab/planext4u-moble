@@ -27,7 +27,7 @@ void main() {
       expect(transport.requests.single.method, 'GET');
       expect(transport.requests.single.url.path, '/v1/me/data-export');
       expect(transport.requests.single.url.queryParametersAll, {
-        'schema': ['9'],
+        'schema': ['10'],
       });
     },
   );
@@ -419,11 +419,51 @@ void main() {
     },
   );
 
+  test('version ten saves own collection names without linked posts', () {
+    final source = _payload()
+      ..['schema_version'] = 10
+      ..['contact_snapshots'] = <Object?>[]
+      ..['deletion_history'] = <Object?>[]
+      ..['vendor_applications'] = <Object?>[]
+      ..['rider_profiles'] = <Object?>[]
+      ..['customer_addresses'] = <Object?>[]
+      ..['social_posts'] = <Object?>[]
+      ..['social_profiles'] = <Object?>[]
+      ..['social_comments'] = <Object?>[]
+      ..['social_sent_messages'] = <Object?>[]
+      ..['social_ephemeral_captions'] = <Object?>[]
+      ..['social_collections'] = [
+        {
+          'id': '53535353-5353-4535-8535-535353535353',
+          'country': 'IN',
+          'name': 'My recipes',
+          'created_at': '2026-10-25T12:00:00Z',
+          'updated_at': '2026-10-25T12:00:00Z',
+          'post_ids': ['foreign-post-reference'],
+          'owner_identity_id': 'private-owner',
+        },
+      ];
+    final exported = AccountDataExport.fromJson(source);
+    expect(exported.socialCollectionCount, 1);
+    expect(exported.document!.json, contains('My recipes'));
+    expect(exported.document!.json, isNot(contains('foreign-post-reference')));
+    expect(exported.document!.json, isNot(contains('private-owner')));
+    final invalid = Map<String, Object?>.from(source)
+      ..['social_collections'] = [
+        {
+          ...(source['social_collections']! as List).single
+              as Map<String, Object?>,
+          'name': 'x',
+        },
+      ];
+    expect(() => AccountDataExport.fromJson(invalid), throwsFormatException);
+  });
+
   test(
     'unsupported versions and malformed or oversized records fail closed',
     () {
       expect(
-        () => AccountDataExport.fromJson(_payload()..['schema_version'] = 10),
+        () => AccountDataExport.fromJson(_payload()..['schema_version'] = 11),
         throwsFormatException,
       );
       expect(
@@ -647,7 +687,7 @@ final class _ExportTransport implements ApiTransport {
         utf8.encode(
           jsonEncode(
             _payload()
-              ..['schema_version'] = 9
+              ..['schema_version'] = 10
               ..['contact_snapshots'] = <Object?>[]
               ..['deletion_history'] = <Object?>[]
               ..['vendor_applications'] = <Object?>[]
@@ -657,7 +697,8 @@ final class _ExportTransport implements ApiTransport {
               ..['social_profiles'] = <Object?>[]
               ..['social_comments'] = <Object?>[]
               ..['social_sent_messages'] = <Object?>[]
-              ..['social_ephemeral_captions'] = <Object?>[],
+              ..['social_ephemeral_captions'] = <Object?>[]
+              ..['social_collections'] = <Object?>[],
           ),
         ),
       ),
