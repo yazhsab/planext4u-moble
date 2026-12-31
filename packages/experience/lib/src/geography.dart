@@ -267,17 +267,21 @@ final class GeographyController extends ChangeNotifier {
   }
 
   Future<bool> choose(GeographyReference reference) async {
-    if (!_current ||
-        _status != GeographyStatus.ready ||
-        _page == null ||
-        !_page!.items.any(
-          (e) =>
-              e.id == reference.id &&
-              e.masterRevision == reference.masterRevision,
-        )) {
+    if (!_current || _status != GeographyStatus.ready || _page == null) {
       return false;
     }
-    _path = [..._path, reference];
+    GeographyReference? selected;
+    for (final item in _page!.items) {
+      if (item.id == reference.id &&
+          item.masterRevision == reference.masterRevision) {
+        selected = item;
+        break;
+      }
+    }
+    if (selected == null) return false;
+    // Keep the displayed directory row authoritative even when a caller
+    // supplies a different object with the same identity and revision.
+    _path = [..._path, selected];
     ++_generation;
     _page = null;
     if (_path.length < 5) {

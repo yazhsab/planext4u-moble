@@ -145,7 +145,18 @@ void main() {
           controller = GeographyController(_Directory(), country: 'IN');
       await controller.load();
       final old = controller.page!.items.first;
-      await controller.choose(old);
+      final altered = GeographyReference(
+        id: old.id,
+        country: 'US',
+        kind: old.kind,
+        code: 'US',
+        nameEN: 'Altered',
+        nameTA: 'Altered',
+        masterRevision: old.masterRevision,
+      );
+      await controller.choose(altered);
+      expect(controller.path.single.country, 'IN');
+      expect(controller.path.single.nameEN, old.nameEN);
       expect(controller.kind, 'STATE');
       expect(await controller.choose(old), isFalse);
       await controller.back();
