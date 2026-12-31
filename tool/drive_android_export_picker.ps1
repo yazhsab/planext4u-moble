@@ -3,24 +3,25 @@ param(
   [ValidatePattern('^emulator-[0-9]+$')][string]$Device='emulator-5554',
   [Parameter(Mandatory=$true)][ValidateSet('customer','vendor','rider')][string]$Role,
   [Parameter(Mandatory=$true)][string]$LogFile,
-  [Parameter(Mandatory=$true)][string]$EvidenceDirectory
+  [Parameter(Mandatory=$true)][string]$EvidenceDirectory,
+  [ValidateSet('planext4u-phase2-api35','planext4u-phase2-aosp35')][string]$ExpectedAVD='planext4u-phase2-api35'
 )
 
 # Test-only automation. The exact dedicated AVD, role checkpoint and foreground
 # Android DocumentsUI are all required before a key or tap can be sent.
 $ErrorActionPreference='Stop'
 $name=@(& $Adb -s $Device emu avd name 2>$null)
-if($LASTEXITCODE -ne 0 -or $name.Count -lt 1 -or $name[0].Trim() -ne 'planext4u-phase2-api35'){throw 'Only the dedicated synthetic AVD may be automated.'}
+if($LASTEXITCODE -ne 0 -or $name.Count -lt 1 -or $name[0].Trim() -ne $ExpectedAVD){throw 'Only the selected dedicated synthetic AVD may be automated.'}
 $repo=[IO.Path]::GetFullPath((Split-Path -Parent $PSScriptRoot))
 $evidence=[IO.Path]::GetFullPath($EvidenceDirectory)
 if(-not $evidence.StartsWith($repo+'\build\',[StringComparison]::OrdinalIgnoreCase)){throw 'Picker evidence must stay in the mobile build directory.'}
-$report=[ordered]@{check_id='native-document-picker';role=$Role;result='IN_PROGRESS';device=$Device;checks=@()}
+$report=[ordered]@{check_id='native-document-picker';role=$Role;result='IN_PROGRESS';device=$Device;avd=$ExpectedAVD;checks=@()}
 $reportPath=Join-Path $evidence "$Role-picker.json"
 function Save-PickerReport { [IO.File]::WriteAllText($reportPath,($report|ConvertTo-Json -Depth 6),[Text.UTF8Encoding]::new($false)) }
 function Save-PickerObservation($value) { [IO.File]::WriteAllText((Join-Path $evidence "$Role-picker-observation.private.json"),($value|ConvertTo-Json -Depth 5),[Text.UTF8Encoding]::new($false)) }
 function Assert-TestAVD {
   $current=@(& $Adb -s $Device emu avd name 2>$null)
-  if($LASTEXITCODE -ne 0 -or $current.Count -lt 1 -or $current[0].Trim() -ne 'planext4u-phase2-api35'){throw 'The dedicated synthetic AVD is no longer available.'}
+  if($LASTEXITCODE -ne 0 -or $current.Count -lt 1 -or $current[0].Trim() -ne $ExpectedAVD){throw 'The selected dedicated synthetic AVD is no longer available.'}
 }
 function Tap-Node($node){
   Assert-TestAVD

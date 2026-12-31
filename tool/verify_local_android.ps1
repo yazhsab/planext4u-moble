@@ -5,6 +5,7 @@ param(
   [Parameter(Mandatory = $true)][string]$GradleUserHome,
   [ValidateSet('customer','vendor','rider')][string[]]$Apps = @('customer','vendor','rider'),
   [ValidatePattern('^emulator-[0-9]+$')][string]$Device = 'emulator-5554',
+  [ValidateSet('planext4u-phase2-api35','planext4u-phase2-aosp35')][string]$ExpectedAVD = 'planext4u-phase2-api35',
   [switch]$VerifyPortableExport,
   [ValidatePattern('^[a-z0-9-]+$')][string]$EvidenceDirectoryName = 'phase2-local-android'
 )
@@ -20,7 +21,7 @@ foreach ($required in @($adb, $flutter, (Join-Path $JavaHome 'bin\java.exe'))) {
   if (-not (Test-Path -LiteralPath $required -PathType Leaf)) { throw "Required tool is unavailable: $required" }
 }
 New-Item -ItemType Directory -Path $outputDirectory -Force | Out-Null
-$report = [ordered]@{check_id='android-local-foundations'; result='IN_PROGRESS'; device=$Device; avd='planext4u-phase2-api35'; external_provider_verified=$false; results=@()}
+$report = [ordered]@{check_id='android-local-foundations'; result='IN_PROGRESS'; device=$Device; avd=$ExpectedAVD; external_provider_verified=$false; results=@()}
 function Save-Report {
   $report.updated_at = [DateTimeOffset]::UtcNow.ToString('o')
   [IO.File]::WriteAllText((Join-Path $outputDirectory 'report.json'), ($report | ConvertTo-Json -Depth 8), [Text.UTF8Encoding]::new($false))
@@ -78,7 +79,7 @@ try {
     if($VerifyPortableExport){
       $nativeLog=Join-Path $outputDirectory $entry.log
       [IO.File]::WriteAllText($nativeLog,'',[Text.UTF8Encoding]::new($false))
-      $pickerProcess=Start-Process -FilePath (Get-Process -Id $PID).Path -ArgumentList @('-NoProfile','-File',('"'+(Join-Path $PSScriptRoot 'drive_android_export_picker.ps1')+'"'),'-Adb',('"'+$adb+'"'),'-Device',$Device,'-Role',$app,'-LogFile',('"'+$nativeLog+'"'),'-EvidenceDirectory',('"'+$outputDirectory+'"')) -WindowStyle Hidden -PassThru -RedirectStandardOutput (Join-Path $outputDirectory "$app-picker.out.log") -RedirectStandardError (Join-Path $outputDirectory "$app-picker.err.log")
+      $pickerProcess=Start-Process -FilePath (Get-Process -Id $PID).Path -ArgumentList @('-NoProfile','-File',('"'+(Join-Path $PSScriptRoot 'drive_android_export_picker.ps1')+'"'),'-Adb',('"'+$adb+'"'),'-Device',$Device,'-ExpectedAVD',$ExpectedAVD,'-Role',$app,'-LogFile',('"'+$nativeLog+'"'),'-EvidenceDirectory',('"'+$outputDirectory+'"')) -WindowStyle Hidden -PassThru -RedirectStandardOutput (Join-Path $outputDirectory "$app-picker.out.log") -RedirectStandardError (Join-Path $outputDirectory "$app-picker.err.log")
     }
     Push-Location (Join-Path $repository "apps\$app")
     $flutterProcess=$null
