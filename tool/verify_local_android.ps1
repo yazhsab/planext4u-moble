@@ -7,6 +7,7 @@ param(
   [ValidatePattern('^emulator-[0-9]+$')][string]$Device = 'emulator-5554',
   [ValidateSet('planext4u-phase2-api35','planext4u-phase2-aosp35')][string]$ExpectedAVD = 'planext4u-phase2-api35',
   [switch]$VerifyPortableExport,
+  [string]$PrebuiltIntegrationBuildReport,
   [ValidatePattern('^[a-z0-9-]+$')][string]$EvidenceDirectoryName = 'phase2-local-android'
 )
 
@@ -64,6 +65,15 @@ try {
   $env:GRADLE_OPTS='-Dorg.gradle.jvmargs=-Xmx2048m -Dorg.gradle.daemon=false'
   $env:PATH=(Join-Path $FlutterSdk 'bin')+';'+(Join-Path $JavaHome 'bin')+';'+$env:PATH
   $report.source_fingerprint=Source-Fingerprint
+  $prebuilt=$null
+  if($PrebuiltIntegrationBuildReport){
+    if(-not $VerifyPortableExport){throw 'Prebuilt integration APKs require the guarded portable export journey.'}
+    $buildReceipt=[IO.Path]::GetFullPath($PrebuiltIntegrationBuildReport)
+    if(-not $buildReceipt.StartsWith($repository+'\build\',[StringComparison]::OrdinalIgnoreCase) -or [IO.Path]::GetFileName($buildReceipt) -ne 'report.json') {throw 'Prebuilt receipt must be an Android build report under the mobile build directory.'}
+    $prebuilt=Get-Content -LiteralPath $buildReceipt -Raw | ConvertFrom-Json
+    if($prebuilt.result -ne 'PASSED' -or $prebuilt.integration_target -ne $true -or $prebuilt.source_unchanged -ne $true -or $prebuilt.source_fingerprint -ne $report.source_fingerprint -or $prebuilt.country_code -ne 'IN'){throw 'Prebuilt integration receipt is not current or complete.'}
+    $report.prebuilt_build_receipt=$buildReceipt
+  }
   foreach ($app in ($Apps | Select-Object -Unique)) {
     $package = "net.planext4u.$app.dev"
     $installed = @(& $adb -s $Device shell pm path $package)
@@ -86,7 +96,15 @@ try {
     try {
       $nativeLog=Join-Path $outputDirectory $entry.log
       $worker=Join-Path $outputDirectory "$app-worker.ps1"
-      $arguments=@('test','--no-pub','integration_test/local_foundation_test.dart','-d',$Device,'--flavor','development','--dart-define=APP_ENV=development','--dart-define=API_BASE_URL=http://10.0.2.2:8082',"--dart-define=VERIFY_PORTABLE_EXPORT=$($VerifyPortableExport.IsPresent.ToString().ToLowerInvariant())",'--reporter','expanded')
+      if($prebuilt){
+        $built=@($prebuilt.results | Where-Object {$_.app -eq $app -and $_.flavor -eq 'development' -and $_.result -eq 'PASSED'})
+        $apk=Join-Path $repository "apps\$app\build\app\outputs\flutter-apk\app-development-debug.apk"
+        if($built.Count -ne 1 -or [IO.Path]::GetFullPath([string]$built[0].artifact) -ne [IO.Path]::GetFullPath($apk) -or $built[0].application_id -ne "net.planext4u.$app.dev" -or (Get-FileHash -LiteralPath $apk -Algorithm SHA256).Hash.ToLowerInvariant() -ne $built[0].sha256){throw "Prebuilt $app integration APK does not match its current-source receipt."}
+        $entry.apk_sha256=$built[0].sha256
+        $arguments=@('drive','--no-pub','-d',$Device,'--flavor','development','--target','integration_test/local_foundation_test.dart','--driver','test_driver/native_driver.dart','--use-application-binary',$apk,'--timeout','420')
+      }else{
+        $arguments=@('test','--no-pub','integration_test/local_foundation_test.dart','-d',$Device,'--flavor','development','--dart-define=APP_ENV=development','--dart-define=API_BASE_URL=http://10.0.2.2:8082',"--dart-define=VERIFY_PORTABLE_EXPORT=$($VerifyPortableExport.IsPresent.ToString().ToLowerInvariant())",'--reporter','expanded')
+      }
       $workerLines=@('$ErrorActionPreference = ''Stop''',('Set-Location -LiteralPath '+(Quote-WorkerArgument (Get-Location).Path)),('& '+(Quote-WorkerArgument $flutter)+' '+(($arguments|ForEach-Object {Quote-WorkerArgument $_}) -join ' ')+' *> '+(Quote-WorkerArgument $nativeLog)),'exit $LASTEXITCODE')
       [IO.File]::WriteAllText($worker,($workerLines -join "`n"),[Text.UTF8Encoding]::new($false))
       $flutterProcess=Start-Process -FilePath (Get-Process -Id $PID).Path -ArgumentList @('-NoProfile','-File',('"'+$worker+'"')) -WindowStyle Hidden -PassThru -RedirectStandardOutput (Join-Path $outputDirectory "$app-worker.out.log") -RedirectStandardError (Join-Path $outputDirectory "$app-worker.err.log")
